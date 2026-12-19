@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
+    globalSetup: ['./tests/helpers/env-guard.ts'],
     testTimeout: 30000,
     hookTimeout: 120000,
     coverage: {

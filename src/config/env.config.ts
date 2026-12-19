@@ -1,7 +1,9 @@
 import dotenv from 'dotenv';
 import { z } from 'zod';
 
-dotenv.config();
+if (process.env.NODE_ENV !== 'test') {
+  dotenv.config();
+}
 
 // Enforce UTC timezone globally across the entire Node.js runtime process
 process.env.TZ = process.env.TZ || 'UTC';
