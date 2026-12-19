@@ -1,6 +1,5 @@
 import { Database } from '#config/database.config.js';
 import { RedisManager } from '#config/redis.config.js';
-import { env } from '#config/env.config.js';
 import { DateUtil } from '#shared/utils/date.util.js';
 
 export interface HealthStatus {
@@ -21,6 +20,7 @@ export interface HealthStatus {
 export class HealthService {
   public static async getHealth(): Promise<HealthStatus> {
     const isDbHealthy = await Database.isHealthy();
+    const isRedisEnabled = RedisManager.isRedisEnabled();
     const isRedisHealthy = await RedisManager.isHealthy();
 
     const memUsage = process.memoryUsage();
@@ -29,7 +29,7 @@ export class HealthService {
     let overallStatus: 'healthy' | 'degraded' | 'unhealthy' = 'healthy';
     if (!isDbHealthy) {
       overallStatus = 'unhealthy';
-    } else if (env.REDIS_ENABLED && !isRedisHealthy) {
+    } else if (isRedisEnabled && !isRedisHealthy) {
       overallStatus = 'degraded';
     }
 
@@ -40,7 +40,7 @@ export class HealthService {
       version: '1.0.0',
       services: {
         database: isDbHealthy ? 'up' : 'down',
-        redis: !env.REDIS_ENABLED ? 'disabled' : isRedisHealthy ? 'up' : 'down',
+        redis: !isRedisEnabled ? 'disabled' : isRedisHealthy ? 'up' : 'down',
       },
       system: {
         memoryUsageMB,

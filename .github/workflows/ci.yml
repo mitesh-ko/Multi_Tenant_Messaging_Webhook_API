@@ -52,8 +52,8 @@ jobs:
       - name: Production Build
         run: npm run build
 
-      - name: Run Test Suite
-        run: npm run test
+      - name: Run Test Suite with Coverage
+        run: npm run test:coverage
         env:
           NODE_ENV: test
           POSTGRES_HOST: localhost
@@ -62,3 +62,56 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres_ci_password
           REDIS_ENABLED: false
+
+  compose-smoke:
+    name: Docker Compose Smoke Test
+    needs: validate-and-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Start Docker Compose stack
+        run: docker compose up -d --build
+
+      - name: Wait for API health and verify metrics
+        run: |
+          set -euo pipefail
+          status="000"
+          for i in $(seq 1 30); do
+            status=$(curl -s -o /tmp/health.json -w '%{http_code}' http://localhost:4000/health || true)
+            if [ "$status" = "200" ]; then
+              echo "Health check passed on attempt $i:"
+              cat /tmp/health.json
+              echo ""
+              break
+            fi
+            echo "Attempt $i: /health returned HTTP $status, retrying in 2s..."
+            sleep 2
+          done
+
+          if [ "$status" != "200" ]; then
+            echo "API health check failed (last HTTP status: $status)"
+            exit 1
+          fi
+
+          node -e "const fs = require('fs'); const body = JSON.parse(fs.readFileSync('/tmp/health.json', 'utf8')); if (!(body?.data?.status === 'healthy' && body?.data?.services?.database === 'up' && body?.data?.services?.redis === 'up')) { console.error('Unexpected health payload:', body); process.exit(1); }"
+          echo "Health payload assertions passed"
+
+          metrics_status=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/metrics)
+          if [ "$metrics_status" != "200" ]; then
+            echo "Metrics endpoint returned HTTP $metrics_status (expected 200)"
+            exit 1
+          fi
+          echo "Metrics check passed with HTTP 200"
+
+      - name: Print Docker Compose logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: docker compose down -v
