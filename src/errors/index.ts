@@ -39,6 +39,16 @@ export class ValidationError extends AppError {
   }
 }
 
+export class TooManyRequestsError extends AppError {
+  constructor(
+    message = 'Too many requests, please try again later.',
+    errorCode = 'RATE_LIMIT_EXCEEDED',
+    details?: unknown
+  ) {
+    super(message, HttpStatus.TOO_MANY_REQUESTS, errorCode, details);
+  }
+}
+
 export class InternalServerError extends AppError {
   constructor(message = 'Internal server error', details?: unknown) {
     super(message, HttpStatus.INTERNAL_SERVER_ERROR, 'INTERNAL_SERVER_ERROR', details, false);

@@ -17,8 +17,11 @@ const envSchema = z.object({
 
   // CORS - can be JSON array or comma separated
   CORS_ORIGIN: z.string().default('["http://localhost:3000","http://127.0.0.1:3000","http://localhost:5173"]'),
-  RATE_LIMIT_WINDOW_MS: z.coerce.number().default(900000), // 15 mins
-  RATE_LIMIT_MAX: z.coerce.number().default(100),
+  BODY_LIMIT: z.string().trim().min(1).default('1mb'),
+  API_RATE_LIMIT_CAPACITY: z.coerce.number().int().min(1).default(60),
+  API_RATE_LIMIT_REFILL_PER_SEC: z.coerce.number().positive().default(10),
+  WEBHOOK_RATE_LIMIT_CAPACITY: z.coerce.number().int().min(1).default(120),
+  WEBHOOK_RATE_LIMIT_REFILL_PER_SEC: z.coerce.number().positive().default(20),
 
   // PostgreSQL
   DATABASE_URL: z.string().optional(),
@@ -42,6 +45,7 @@ const envSchema = z.object({
     .string()
     .transform((val) => val === 'true')
     .default('false'),
+  WORKER_METRICS_PORT: z.coerce.number().int().min(0).max(65535).default(9091),
 
   // Redis
   REDIS_ENABLED: z

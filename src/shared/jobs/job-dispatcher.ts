@@ -1,6 +1,6 @@
 import { Queue } from 'bullmq';
 import { randomUUID } from 'crypto';
-import { DeadLetterEntry, JobOptions, JobState, JobStatus } from './job.types.js';
+import { DeadLetterEntry, JobOptions, JobState, JobStatus, QueueMetrics } from './job.types.js';
 import { JobRegistry } from './job-registry.js';
 import { RedisManager } from '#config/redis.config.js';
 import { env } from '#config/env.config.js';
@@ -28,6 +28,25 @@ export class JobDispatcher {
   private static inMemoryJobs = new Map<string, JobStatus<unknown>>();
   private static inMemoryDlq: DeadLetterEntry[] = [];
   private static readonly MAX_IN_MEMORY_JOBS = 200;
+  private static readonly REDIS_OP_TIMEOUT_MS = 1000;
+
+  private static async withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`${label} timed out after ${ms}ms`));
+          }, ms);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
 
   private static getQueue(): Queue | null {
     if (!RedisManager.isRedisEnabled()) {
@@ -36,7 +55,7 @@ export class JobDispatcher {
 
     if (!this.bullQueue) {
       try {
-        const connection = RedisManager.getConnectionOptions();
+        const connection = RedisManager.getProducerConnectionOptions();
         this.bullQueue = new Queue(this.defaultQueueName, {
           connection,
           defaultJobOptions: {
@@ -48,6 +67,10 @@ export class JobDispatcher {
             removeOnComplete: 100,
             removeOnFail: 500,
           },
+        });
+
+        this.bullQueue.on('error', (err: Error) => {
+          logger.warn({ err: err.message }, 'BullMQ queue error');
         });
 
         logger.info({ queue: this.defaultQueueName }, 'Initialized BullMQ Queue with Redis');
@@ -67,13 +90,17 @@ export class JobDispatcher {
 
     if (!this.dlqQueue) {
       try {
-        const connection = RedisManager.getConnectionOptions();
+        const connection = RedisManager.getProducerConnectionOptions();
         this.dlqQueue = new Queue(this.dlqQueueName, {
           connection,
           defaultJobOptions: {
             removeOnComplete: false,
             removeOnFail: false,
           },
+        });
+
+        this.dlqQueue.on('error', (err: Error) => {
+          logger.warn({ err: err.message }, 'BullMQ queue error');
         });
       } catch (err) {
         logger.error({ err }, 'Failed to initialize BullMQ DLQ queue');
@@ -99,20 +126,24 @@ export class JobDispatcher {
     if (queue) {
       if (options.repeatEveryMs) {
         const schedulerId = options.jobId ?? jobName;
-        const job = await queue.upsertJobScheduler(
-          schedulerId,
-          { every: options.repeatEveryMs },
-          {
-            name: jobName,
-            data: payload,
-            opts: {
-              attempts: options.attempts ?? env.WEBHOOK_MAX_ATTEMPTS,
-              backoff: options.backoff ?? { type: 'exponential', delay: env.WEBHOOK_BACKOFF_MS },
-              priority: options.priority,
-              removeOnComplete: options.removeOnComplete ?? 100,
-              removeOnFail: options.removeOnFail ?? 500,
-            },
-          }
+        const job = await this.withTimeout(
+          queue.upsertJobScheduler(
+            schedulerId,
+            { every: options.repeatEveryMs },
+            {
+              name: jobName,
+              data: payload,
+              opts: {
+                attempts: options.attempts ?? env.WEBHOOK_MAX_ATTEMPTS,
+                backoff: options.backoff ?? { type: 'exponential', delay: env.WEBHOOK_BACKOFF_MS },
+                priority: options.priority,
+                removeOnComplete: options.removeOnComplete ?? 100,
+                removeOnFail: options.removeOnFail ?? 500,
+              },
+            }
+          ),
+          this.REDIS_OP_TIMEOUT_MS,
+          'BullMQ upsertJobScheduler'
         );
 
         logger.info(
@@ -123,15 +154,19 @@ export class JobDispatcher {
         return job.id ?? schedulerId;
       }
 
-      const job = await queue.add(jobName, payload, {
-        delay: options.delay,
-        attempts: options.attempts ?? env.WEBHOOK_MAX_ATTEMPTS,
-        backoff: options.backoff ?? { type: 'exponential', delay: env.WEBHOOK_BACKOFF_MS },
-        priority: options.priority,
-        jobId: options.jobId,
-        removeOnComplete: options.removeOnComplete ?? 100,
-        removeOnFail: options.removeOnFail ?? 500,
-      });
+      const job = await this.withTimeout(
+        queue.add(jobName, payload, {
+          delay: options.delay,
+          attempts: options.attempts ?? env.WEBHOOK_MAX_ATTEMPTS,
+          backoff: options.backoff ?? { type: 'exponential', delay: env.WEBHOOK_BACKOFF_MS },
+          priority: options.priority,
+          jobId: options.jobId,
+          removeOnComplete: options.removeOnComplete ?? 100,
+          removeOnFail: options.removeOnFail ?? 500,
+        }),
+        this.REDIS_OP_TIMEOUT_MS,
+        'BullMQ queue.add'
+      );
 
       logger.info(
         { jobId: job.id, jobName, delay: options.delay, queue: this.defaultQueueName },
@@ -233,7 +268,7 @@ export class JobDispatcher {
   ): Promise<void> {
     const dlq = this.getDlqQueue();
     if (dlq) {
-      await dlq.add(jobName, payload);
+      await this.withTimeout(dlq.add(jobName, payload), this.REDIS_OP_TIMEOUT_MS, 'BullMQ dlq.add');
       logger.error({ jobName, payload }, 'Moved exhausted job to BullMQ dead-letter queue');
       return;
     }
@@ -248,6 +283,72 @@ export class JobDispatcher {
 
   public static getInMemoryDeadLetterJobs(): DeadLetterEntry[] {
     return [...this.inMemoryDlq];
+  }
+
+  public static async getQueueMetrics(): Promise<QueueMetrics> {
+    const queue = this.getQueue();
+    if (queue) {
+      try {
+        const counts = await this.withTimeout(
+          queue.getJobCounts('waiting', 'active', 'delayed', 'failed'),
+          this.REDIS_OP_TIMEOUT_MS,
+          'BullMQ getJobCounts'
+        );
+        const dlqQueue = this.getDlqQueue();
+        const dlqCount = dlqQueue
+          ? await this.withTimeout(
+              dlqQueue.getJobCountByTypes('waiting', 'active', 'delayed', 'failed', 'completed'),
+              this.REDIS_OP_TIMEOUT_MS,
+              'BullMQ dlq getJobCountByTypes'
+            )
+          : 0;
+
+        return {
+          waiting: counts.waiting ?? 0,
+          active: counts.active ?? 0,
+          delayed: counts.delayed ?? 0,
+          failed: counts.failed ?? 0,
+          dlq: dlqCount,
+        };
+      } catch (err) {
+        logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Failed to read BullMQ queue metrics; falling back to in-memory counts'
+        );
+      }
+    }
+
+    let waiting = 0;
+    let active = 0;
+    let delayed = 0;
+    let failed = 0;
+
+    for (const job of this.inMemoryJobs.values()) {
+      switch (job.state) {
+        case 'waiting':
+          waiting += 1;
+          break;
+        case 'active':
+          active += 1;
+          break;
+        case 'delayed':
+          delayed += 1;
+          break;
+        case 'failed':
+          failed += 1;
+          break;
+        default:
+          break;
+      }
+    }
+
+    return {
+      waiting,
+      active,
+      delayed,
+      failed,
+      dlq: this.inMemoryDlq.length,
+    };
   }
 
   /**

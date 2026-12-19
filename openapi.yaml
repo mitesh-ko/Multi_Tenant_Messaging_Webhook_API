@@ -9,6 +9,8 @@ servers:
 tags:
   - name: Health
     description: Service health and readiness endpoints
+  - name: Metrics
+    description: Prometheus observability metrics endpoint
 paths:
   /health:
     get:
@@ -48,3 +50,15 @@ paths:
           description: Application is ready for traffic
         '503':
           description: Application is not ready
+  /metrics:
+    get:
+      summary: Prometheus metrics scrape endpoint
+      tags:
+        - Metrics
+      responses:
+        '200':
+          description: Prometheus text exposition format metrics
+          content:
+            text/plain:
+              schema:
+                type: string

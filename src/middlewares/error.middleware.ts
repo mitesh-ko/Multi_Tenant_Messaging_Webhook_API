@@ -34,6 +34,17 @@ export const errorHandler = (
     return;
   }
 
+  // 3. Body Parser Payload Too Large (413)
+  if ((err as { type?: string; status?: number }).type === 'entity.too.large') {
+    ApiResponse.error(
+      res,
+      'Request payload exceeds maximum allowed size',
+      HttpStatus.PAYLOAD_TOO_LARGE,
+      'PAYLOAD_TOO_LARGE'
+    );
+    return;
+  }
+
   // 3. Unhandled / Non-Operational Server Exceptions (500)
   logger.error(
     {

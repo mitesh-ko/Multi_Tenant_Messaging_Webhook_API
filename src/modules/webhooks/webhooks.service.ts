@@ -8,10 +8,15 @@ import {
   NotFoundError,
 } from '#errors/index.js';
 import { MessagesRepository, messagesRepository } from '#modules/messages/messages.repository.js';
-import { JobDispatcher } from '#shared/jobs/job-dispatcher.js';
-import { WEBHOOK_EVENT_JOB_NAME } from '#shared/jobs/handlers/webhook-event.handler.js';
+import type { MessageStatus } from '#modules/messages/messages.schema.js';
+import { MetricsService, metricsService } from '#modules/metrics/metrics.service.js';
+import {
+  JobDispatcher,
+  registerCoreJobHandlers,
+  WEBHOOK_EVENT_JOB_NAME,
+} from '#shared/jobs/index.js';
 import { computeWebhookPayloadHash } from '#shared/utils/hash.js';
-import { evaluateTransition } from './transitions.js';
+import { evaluateTransition, type WebhookTransitionResult } from './transitions.js';
 import { WebhooksRepository, webhooksRepository } from './webhooks.repository.js';
 import type { ProviderWebhookDto, WebhookIngestResponseDto } from './webhooks.schema.js';
 
@@ -19,6 +24,15 @@ export interface WebhookIngestOutcome {
   statusCode: 200 | 202;
   message: string;
   data: WebhookIngestResponseDto;
+}
+
+interface ProcessedWebhookLogContext {
+  eventId: string;
+  messageId: string;
+  tenantId: string;
+  previousStatus: MessageStatus;
+  nextStatus: MessageStatus;
+  result: WebhookTransitionResult;
 }
 
 const isSecretMatch = (expected: string, provided: string): boolean => {
@@ -33,8 +47,11 @@ const isSecretMatch = (expected: string, provided: string): boolean => {
 export class WebhooksService {
   constructor(
     private readonly webhooksRepo: WebhooksRepository = webhooksRepository,
-    private readonly messagesRepo: MessagesRepository = messagesRepository
-  ) {}
+    private readonly messagesRepo: MessagesRepository = messagesRepository,
+    private readonly metrics: MetricsService = metricsService
+  ) {
+    registerCoreJobHandlers();
+  }
 
   public verifyWebhookSecret(providedSecret?: string): void {
     if (!env.WEBHOOK_SECRET) {
@@ -42,6 +59,7 @@ export class WebhooksService {
     }
 
     if (!providedSecret || !isSecretMatch(env.WEBHOOK_SECRET, providedSecret)) {
+      this.metrics.recordWebhookReceived('invalid_secret');
       throw new ForbiddenError('Invalid webhook secret', 'INVALID_WEBHOOK_SECRET');
     }
   }
@@ -55,6 +73,7 @@ export class WebhooksService {
     // 1. Verify referenced message exists (unknown message returns 404 and stores nothing)
     const message = await this.messagesRepo.findById(dto.messageId);
     if (!message) {
+      this.metrics.recordWebhookReceived('unknown_message');
       throw new NotFoundError(`Message '${dto.messageId}' was not found`);
     }
 
@@ -76,12 +95,14 @@ export class WebhooksService {
       }
 
       if (existing.payload_hash !== payloadHash) {
+        this.metrics.recordWebhookReceived('conflict');
         throw new ConflictError(
           `Event '${dto.eventId}' already exists with a different payload`,
           'WEBHOOK_PAYLOAD_CONFLICT'
         );
       }
 
+      this.metrics.recordWebhookReceived('duplicate');
       return {
         statusCode: 200,
         message: 'Duplicate webhook event acknowledged',
@@ -122,6 +143,7 @@ export class WebhooksService {
       );
     }
 
+    this.metrics.recordWebhookReceived('accepted');
     return {
       statusCode: 202,
       message: 'Webhook event accepted for processing',
@@ -139,69 +161,76 @@ export class WebhooksService {
     eventId: string,
     context: { attempt: number; maxAttempts: number }
   ): Promise<void> {
+    const startNs = process.hrtime.bigint();
+
     try {
-      await this.webhooksRepo.withTransaction(async (trx) => {
-        const event = await this.webhooksRepo.findByEventIdForUpdate(eventId, trx);
-        if (!event) {
-          throw new NotFoundError(`Webhook event '${eventId}' was not found`);
-        }
+      const processedContext =
+        await this.webhooksRepo.withTransaction<ProcessedWebhookLogContext | null>(async (trx) => {
+          const event = await this.webhooksRepo.findByEventIdForUpdate(eventId, trx);
+          if (!event) {
+            throw new NotFoundError(`Webhook event '${eventId}' was not found`);
+          }
 
-        // Idempotent worker check: skip already-processed events
-        if (event.state === 'PROCESSED') {
-          return;
-        }
+          // Idempotent worker check: skip already-processed events
+          if (event.state === 'PROCESSED') {
+            return null;
+          }
 
-        const message = await this.webhooksRepo.findMessageForUpdate(event.message_id, trx);
-        if (!message) {
-          throw new NotFoundError(`Message '${event.message_id}' was not found`);
-        }
+          const message = await this.webhooksRepo.findMessageForUpdate(event.message_id, trx);
+          if (!message) {
+            throw new NotFoundError(`Message '${event.message_id}' was not found`);
+          }
 
-        const decision = evaluateTransition(message.status, event.status);
+          const decision = evaluateTransition(message.status, event.status);
 
-        const updatedRows = await this.webhooksRepo.updateMessageOnTransition(
-          {
-            messageId: message.id,
-            expectedVersion: message.version,
-            nextStatus: decision.nextStatus,
-            eventStatus: event.status,
-            occurredAt: new Date(event.occurred_at),
-            updateStatus: decision.shouldUpdateMessageStatus,
-            backfillTimestamp: decision.shouldBackfillTimestamp,
-          },
-          trx
-        );
-
-        if (decision.shouldUpdateMessageStatus && updatedRows !== 1) {
-          throw new ConflictError(
-            `Optimistic concurrency conflict while updating message '${message.id}'`,
-            'CONCURRENCY_CONFLICT'
+          const updatedRows = await this.webhooksRepo.updateMessageOnTransition(
+            {
+              messageId: message.id,
+              expectedVersion: message.version,
+              nextStatus: decision.nextStatus,
+              eventStatus: event.status,
+              occurredAt: new Date(event.occurred_at),
+              updateStatus: decision.shouldUpdateMessageStatus,
+              backfillTimestamp: decision.shouldBackfillTimestamp,
+            },
+            trx
           );
-        }
 
-        await this.webhooksRepo.markEventProcessed(
-          {
-            eventId: event.event_id,
-            result: decision.result,
-            attempts: event.attempts + 1,
-          },
-          trx
-        );
+          if (decision.shouldUpdateMessageStatus && updatedRows !== 1) {
+            throw new ConflictError(
+              `Optimistic concurrency conflict while updating message '${message.id}'`,
+              'CONCURRENCY_CONFLICT'
+            );
+          }
 
-        logger.info(
-          {
+          await this.webhooksRepo.markEventProcessed(
+            {
+              eventId: event.event_id,
+              result: decision.result,
+              attempts: event.attempts + 1,
+            },
+            trx
+          );
+
+          return {
             eventId: event.event_id,
             messageId: message.id,
             tenantId: message.tenant_id,
             previousStatus: message.status,
             nextStatus: decision.nextStatus,
             result: decision.result,
-          },
-          'Processed provider webhook event'
-        );
-      });
+          };
+        });
+
+      if (processedContext) {
+        logger.info(processedContext, 'Processed provider webhook event');
+        const durationSeconds = Number(process.hrtime.bigint() - startNs) / 1e9;
+        this.metrics.recordWebhookProcessed(processedContext.result, durationSeconds);
+      }
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       const isExhausted = context.attempt >= context.maxAttempts;
+      this.metrics.recordWebhookFailed(isExhausted);
 
       try {
         await this.webhooksRepo.recordEventFailure({

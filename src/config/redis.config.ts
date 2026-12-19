@@ -105,7 +105,7 @@ export class RedisManager {
     }
   }
 
-  public static getConnectionOptions() {
+  public static getWorkerConnectionOptions() {
     return {
       host: env.REDIS_HOST,
       port: env.REDIS_PORT,
@@ -113,6 +113,21 @@ export class RedisManager {
       db: env.REDIS_DB,
       maxRetriesPerRequest: null,
     };
+  }
+
+  public static getProducerConnectionOptions() {
+    return {
+      host: env.REDIS_HOST,
+      port: env.REDIS_PORT,
+      password: env.REDIS_PASSWORD || undefined,
+      db: env.REDIS_DB,
+      enableOfflineQueue: false,
+      maxRetriesPerRequest: 1,
+    };
+  }
+
+  public static getConnectionOptions() {
+    return this.getWorkerConnectionOptions();
   }
 }
 

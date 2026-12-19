@@ -52,6 +52,14 @@ export interface DeadLetterEntry {
   failedAt: string;
 }
 
+export interface QueueMetrics {
+  waiting: number;
+  active: number;
+  delayed: number;
+  failed: number;
+  dlq: number;
+}
+
 export interface IJobHandler<TPayload = unknown, TResult = unknown> {
   name: string;
   handle(payload: TPayload, context: JobContext): Promise<TResult>;

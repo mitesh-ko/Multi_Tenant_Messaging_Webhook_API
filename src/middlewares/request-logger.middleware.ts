@@ -20,12 +20,13 @@ export const requestLoggerMiddleware = pinoHttp({
     `${req.method} ${req.url} failed with ${res.statusCode}: ${err.message}`,
   autoLogging: {
     ignore: (req: IncomingMessage) => {
-      // Don't flood logs with health check polls
+      // Don't flood logs with health check or Prometheus metrics polls
       return (
         req.url?.includes('/health') ||
         req.url?.includes('/readyz') ||
         req.url?.includes('/livez') ||
-        false
+        req.url === '/metrics' ||
+        Boolean(req.url?.startsWith('/metrics?'))
       );
     },
   },

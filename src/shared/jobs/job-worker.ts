@@ -20,10 +20,12 @@ export class JobWorker {
       return;
     }
 
-    try {
-      const connection = RedisManager.getConnectionOptions();
+    let worker: Worker | null = null;
 
-      this.worker = new Worker(
+    try {
+      const connection = RedisManager.getWorkerConnectionOptions();
+
+      worker = new Worker(
         this.defaultQueueName,
         async (job: Job) => {
           const handler = JobRegistry.getHandler(job.name);
@@ -47,21 +49,21 @@ export class JobWorker {
         }
       );
 
-      this.worker.on('completed', (job: Job) => {
+      worker.on('completed', (job: Job) => {
         logger.info(
           { jobId: job.id, jobName: job.name, attempts: job.attemptsMade },
           '[BullMQ Worker] Job completed successfully'
         );
       });
 
-      this.worker.on('failed', (job: Job | undefined, err: Error) => {
+      worker.on('failed', (job: Job | undefined, err: Error) => {
         logger.error(
           { jobId: job?.id, jobName: job?.name, error: err.message, attempts: job?.attemptsMade },
           '[BullMQ Worker] Job failed'
         );
       });
 
-      this.worker.on('error', (err: Error) => {
+      worker.on('error', (err: Error) => {
         logger.warn({ error: err.message }, '[BullMQ Worker] Worker connection warning');
       });
 
@@ -77,10 +79,14 @@ export class JobWorker {
         }
       );
 
+      this.worker = worker;
       logger.info({ queue: this.defaultQueueName, concurrency: 5 }, 'BullMQ Worker started successfully');
     } catch (error) {
-      logger.error({ error }, 'Failed to start BullMQ worker');
+      if (worker) {
+        await worker.close().catch(() => {});
+      }
       this.worker = null;
+      logger.error({ error }, 'Failed to start BullMQ worker');
     }
   }
 
