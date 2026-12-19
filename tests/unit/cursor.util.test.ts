@@ -34,6 +34,28 @@ describe('Cursor Pagination Utility (Unit Tests)', () => {
       'utf8'
     ).toString('base64url');
     expect(() => decodeCursor(badId)).toThrow(BadRequestError);
+
+    for (const badObject of [
+      null,
+      'string-primitive',
+      123,
+      { createdAt: '2026-10-16T08:30:00.000Z' },
+      { id: generateUlid() },
+      { createdAt: 12345, id: generateUlid() },
+      { createdAt: '2026-10-16T08:30:00.000Z', id: 12345 },
+    ]) {
+      const encodedBad = Buffer.from(JSON.stringify(badObject), 'utf8').toString('base64url');
+      expect(() => decodeCursor(encodedBad)).toThrow(BadRequestError);
+    }
+  });
+
+  it('normalizes timezone offset createdAt values to UTC ISO strings', () => {
+    const id = generateUlid();
+    const encoded = encodeCursor({ createdAt: '2026-10-16T14:00:00.000+05:30', id });
+    expect(decodeCursor(encoded)).toEqual({
+      createdAt: '2026-10-16T08:30:00.000Z',
+      id,
+    });
   });
 
   it('throws BadRequestError when encoding invalid date or id', () => {

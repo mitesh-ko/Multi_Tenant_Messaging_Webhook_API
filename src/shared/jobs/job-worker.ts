@@ -1,6 +1,9 @@
 import { Worker, Job } from 'bullmq';
 import { JobRegistry } from './job-registry.js';
+import { JobDispatcher } from './job-dispatcher.js';
+import { WEBHOOK_SWEEPER_JOB_NAME } from './sweeper.js';
 import { RedisManager } from '#config/redis.config.js';
+import { env } from '#config/env.config.js';
 import { logger } from '#config/logger.config.js';
 
 export class JobWorker {
@@ -32,6 +35,7 @@ export class JobWorker {
             id: job.id!,
             name: job.name,
             attemptsMade: job.attemptsMade,
+            maxAttempts: job.opts.attempts ?? env.WEBHOOK_MAX_ATTEMPTS,
             updateProgress: async (percentage: number) => {
               await job.updateProgress(percentage);
             },
@@ -39,29 +43,41 @@ export class JobWorker {
         },
         {
           connection,
-          concurrency: 5, // Process up to 5 background jobs concurrently
+          concurrency: 5,
         }
       );
 
       this.worker.on('completed', (job: Job) => {
         logger.info(
           { jobId: job.id, jobName: job.name, attempts: job.attemptsMade },
-          '✅ [BullMQ Worker] Job completed successfully'
+          '[BullMQ Worker] Job completed successfully'
         );
       });
 
       this.worker.on('failed', (job: Job | undefined, err: Error) => {
         logger.error(
           { jobId: job?.id, jobName: job?.name, error: err.message, attempts: job?.attemptsMade },
-          '❌ [BullMQ Worker] Job failed'
+          '[BullMQ Worker] Job failed'
         );
       });
 
       this.worker.on('error', (err: Error) => {
-        logger.warn({ error: err.message }, '⚠️ [BullMQ Worker] Worker connection warning');
+        logger.warn({ error: err.message }, '[BullMQ Worker] Worker connection warning');
       });
 
-      logger.info({ queue: this.defaultQueueName, concurrency: 5 }, '🚀 BullMQ Worker started successfully');
+      await JobDispatcher.dispatch(
+        WEBHOOK_SWEEPER_JOB_NAME,
+        {},
+        {
+          jobId: 'webhook-pending-sweeper',
+          repeatEveryMs: env.WEBHOOK_SWEEPER_INTERVAL_MS,
+          attempts: 1,
+          removeOnComplete: 10,
+          removeOnFail: 10,
+        }
+      );
+
+      logger.info({ queue: this.defaultQueueName, concurrency: 5 }, 'BullMQ Worker started successfully');
     } catch (error) {
       logger.error({ error }, 'Failed to start BullMQ worker');
       this.worker = null;

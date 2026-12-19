@@ -1,8 +1,9 @@
 import { Queue } from 'bullmq';
 import { randomUUID } from 'crypto';
-import { JobOptions, JobState, JobStatus } from './job.types.js';
+import { DeadLetterEntry, JobOptions, JobState, JobStatus } from './job.types.js';
 import { JobRegistry } from './job-registry.js';
 import { RedisManager } from '#config/redis.config.js';
+import { env } from '#config/env.config.js';
 import { logger } from '#config/logger.config.js';
 import { DateUtil } from '#shared/utils/date.util.js';
 
@@ -21,8 +22,11 @@ const toJobState = (state: string): JobState => {
 
 export class JobDispatcher {
   private static defaultQueueName = 'app-tasks';
+  private static dlqQueueName = 'app-tasks-dlq';
   private static bullQueue: Queue | null = null;
+  private static dlqQueue: Queue | null = null;
   private static inMemoryJobs = new Map<string, JobStatus<unknown>>();
+  private static inMemoryDlq: DeadLetterEntry[] = [];
   private static readonly MAX_IN_MEMORY_JOBS = 200;
 
   private static getQueue(): Queue | null {
@@ -36,10 +40,10 @@ export class JobDispatcher {
         this.bullQueue = new Queue(this.defaultQueueName, {
           connection,
           defaultJobOptions: {
-            attempts: 3,
+            attempts: env.WEBHOOK_MAX_ATTEMPTS,
             backoff: {
               type: 'exponential',
-              delay: 2000,
+              delay: env.WEBHOOK_BACKOFF_MS,
             },
             removeOnComplete: 100,
             removeOnFail: 500,
@@ -56,6 +60,30 @@ export class JobDispatcher {
     return this.bullQueue;
   }
 
+  private static getDlqQueue(): Queue | null {
+    if (!RedisManager.isRedisEnabled()) {
+      return null;
+    }
+
+    if (!this.dlqQueue) {
+      try {
+        const connection = RedisManager.getConnectionOptions();
+        this.dlqQueue = new Queue(this.dlqQueueName, {
+          connection,
+          defaultJobOptions: {
+            removeOnComplete: false,
+            removeOnFail: false,
+          },
+        });
+      } catch (err) {
+        logger.error({ err }, 'Failed to initialize BullMQ DLQ queue');
+        this.dlqQueue = null;
+      }
+    }
+
+    return this.dlqQueue;
+  }
+
   /**
    * Dispatch a task to the background queue.
    * Returns immediately with the generated Job ID.
@@ -69,10 +97,36 @@ export class JobDispatcher {
 
     // 1. Production Mode: BullMQ + Redis
     if (queue) {
+      if (options.repeatEveryMs) {
+        const schedulerId = options.jobId ?? jobName;
+        const job = await queue.upsertJobScheduler(
+          schedulerId,
+          { every: options.repeatEveryMs },
+          {
+            name: jobName,
+            data: payload,
+            opts: {
+              attempts: options.attempts ?? env.WEBHOOK_MAX_ATTEMPTS,
+              backoff: options.backoff ?? { type: 'exponential', delay: env.WEBHOOK_BACKOFF_MS },
+              priority: options.priority,
+              removeOnComplete: options.removeOnComplete ?? 100,
+              removeOnFail: options.removeOnFail ?? 500,
+            },
+          }
+        );
+
+        logger.info(
+          { jobId: job.id, jobName, repeatEveryMs: options.repeatEveryMs, queue: this.defaultQueueName },
+          'Upserted repeatable BullMQ job scheduler'
+        );
+
+        return job.id ?? schedulerId;
+      }
+
       const job = await queue.add(jobName, payload, {
         delay: options.delay,
-        attempts: options.attempts ?? 3,
-        backoff: options.backoff ?? { type: 'exponential', delay: 2000 },
+        attempts: options.attempts ?? env.WEBHOOK_MAX_ATTEMPTS,
+        backoff: options.backoff ?? { type: 'exponential', delay: env.WEBHOOK_BACKOFF_MS },
         priority: options.priority,
         jobId: options.jobId,
         removeOnComplete: options.removeOnComplete ?? 100,
@@ -90,6 +144,11 @@ export class JobDispatcher {
     // 2. Fallback Mode: In-Memory Asynchronous Execution (when Redis is disabled/offline)
     const jobId = options.jobId || randomUUID();
     const now = DateUtil.toTimestamp();
+    const maxAttempts = options.attempts ?? 1;
+    const baseBackoffDelay =
+      typeof options.backoff === 'number'
+        ? options.backoff
+        : (options.backoff?.delay ?? 10);
 
     const jobRecord: JobStatus<unknown> = {
       id: jobId,
@@ -108,7 +167,7 @@ export class JobDispatcher {
       'Dispatched job to in-memory async background worker'
     );
 
-    const executeTask = () => {
+    const executeAttempt = (): void => {
       setImmediate(async () => {
         const handler = JobRegistry.getHandler(jobName);
         if (!handler) {
@@ -121,13 +180,15 @@ export class JobDispatcher {
 
         jobRecord.state = 'active';
         jobRecord.processedAt = DateUtil.toTimestamp();
+        const currentAttemptIndex = jobRecord.attemptsMade;
         jobRecord.attemptsMade += 1;
 
         try {
           const result = await handler.handle(payload, {
             id: jobId,
             name: jobName,
-            attemptsMade: jobRecord.attemptsMade,
+            attemptsMade: currentAttemptIndex,
+            maxAttempts,
             updateProgress: async (percent: number) => {
               jobRecord.progress = percent;
             },
@@ -138,8 +199,19 @@ export class JobDispatcher {
           jobRecord.returnValue = result;
           jobRecord.finishedAt = DateUtil.toTimestamp();
         } catch (err: unknown) {
+          const errMessage = err instanceof Error ? err.message : 'Unknown job failure';
+          if (jobRecord.attemptsMade < maxAttempts) {
+            jobRecord.state = 'delayed';
+            const backoffMs =
+              typeof options.backoff === 'object' && options.backoff.type === 'exponential'
+                ? baseBackoffDelay * Math.pow(2, currentAttemptIndex)
+                : baseBackoffDelay;
+            setTimeout(executeAttempt, backoffMs);
+            return;
+          }
+
           jobRecord.state = 'failed';
-          jobRecord.failedReason = err instanceof Error ? err.message : 'Unknown job failure';
+          jobRecord.failedReason = errMessage;
           jobRecord.finishedAt = DateUtil.toTimestamp();
           logger.error({ jobId, jobName, err }, 'In-memory background job execution failed');
         }
@@ -147,12 +219,35 @@ export class JobDispatcher {
     };
 
     if (options.delay && options.delay > 0) {
-      setTimeout(executeTask, options.delay);
+      setTimeout(executeAttempt, options.delay);
     } else {
-      executeTask();
+      executeAttempt();
     }
 
     return jobId;
+  }
+
+  public static async sendToDeadLetterQueue<TPayload = unknown>(
+    jobName: string,
+    payload: TPayload
+  ): Promise<void> {
+    const dlq = this.getDlqQueue();
+    if (dlq) {
+      await dlq.add(jobName, payload);
+      logger.error({ jobName, payload }, 'Moved exhausted job to BullMQ dead-letter queue');
+      return;
+    }
+
+    this.inMemoryDlq.push({
+      jobName,
+      payload,
+      failedAt: DateUtil.toUTCISOString(),
+    });
+    logger.error({ jobName, payload }, 'Moved exhausted job to in-memory dead-letter queue');
+  }
+
+  public static getInMemoryDeadLetterJobs(): DeadLetterEntry[] {
+    return [...this.inMemoryDlq];
   }
 
   /**
@@ -186,7 +281,7 @@ export class JobDispatcher {
   }
 
   /**
-   * Graceful close of BullMQ Queue connection on shutdown
+   * Graceful close of BullMQ Queue connections on shutdown
    */
   public static async close(): Promise<void> {
     if (this.bullQueue) {
@@ -194,7 +289,12 @@ export class JobDispatcher {
       this.bullQueue = null;
       logger.info('BullMQ queue closed gracefully');
     }
+    if (this.dlqQueue) {
+      await this.dlqQueue.close();
+      this.dlqQueue = null;
+    }
     this.inMemoryJobs.clear();
+    this.inMemoryDlq = [];
   }
 
   private static saveInMemoryJob(job: JobStatus<unknown>): void {

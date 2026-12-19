@@ -1,8 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
-import { MessagesService } from '#modules/messages/messages.service.js';
+import { MessagesService, toMessageDto } from '#modules/messages/messages.service.js';
 import type { MessagesRepository } from '#modules/messages/messages.repository.js';
 import type { MessageRecord } from '#modules/messages/messages.schema.js';
 import { BadRequestError, ForbiddenError, NotFoundError } from '#errors/index.js';
+import { encodeCursor } from '#shared/utils/cursor.js';
 import { generateUlid, isValidUlid } from '#shared/utils/ulid.js';
 
 const buildRecord = (overrides: Partial<MessageRecord> = {}): MessageRecord => ({
@@ -105,5 +106,47 @@ describe('MessagesService (Unit Tests)', () => {
     await expect(
       service.listConversationMessages('tenant-a', 'conv-100', { limit: 20, cursor: 'bad!' })
     ).rejects.toThrow(BadRequestError);
+  });
+
+  it('returns empty page (not 404) when valid cursor is past the end and maps all timestamps', async () => {
+    const sentAt = new Date('2026-10-16T08:31:00.000Z');
+    const deliveredAt = new Date('2026-10-16T08:32:00.000Z');
+    const readAt = new Date('2026-10-16T08:33:00.000Z');
+    const failedAt = new Date('2026-10-16T08:34:00.000Z');
+
+    const dto = toMessageDto(
+      buildRecord({
+        status: 'READ',
+        sent_at: sentAt,
+        delivered_at: deliveredAt,
+        read_at: readAt,
+        failed_at: failedAt,
+        version: 4,
+      })
+    );
+
+    expect(dto.sentAt).toBe(sentAt.toISOString());
+    expect(dto.deliveredAt).toBe(deliveredAt.toISOString());
+    expect(dto.readAt).toBe(readAt.toISOString());
+    expect(dto.failedAt).toBe(failedAt.toISOString());
+    expect(dto.version).toBe(4);
+
+    const mockRepo = {
+      listConversationMessages: vi.fn().mockResolvedValue([]),
+    } as unknown as MessagesRepository;
+
+    const service = new MessagesService(mockRepo);
+    const tailCursor = encodeCursor({
+      createdAt: '2026-10-16T08:30:00.000Z',
+      id: generateUlid(1760603400000),
+    });
+
+    const tailPage = await service.listConversationMessages('tenant-a', 'conv-100', {
+      limit: 20,
+      cursor: tailCursor,
+    });
+
+    expect(tailPage.messages).toEqual([]);
+    expect(tailPage.pageInfo).toEqual({ nextCursor: null, hasMore: false });
   });
 });

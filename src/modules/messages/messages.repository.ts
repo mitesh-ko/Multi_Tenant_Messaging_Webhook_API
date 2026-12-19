@@ -24,6 +24,15 @@ export class MessagesRepository {
     return created;
   }
 
+  public async findById(
+    messageId: string,
+    trx?: Knex.Transaction
+  ): Promise<MessageRecord | null> {
+    const conn = trx ?? this.db;
+    const row = await conn<MessageRecord>('messages').where({ id: messageId }).first();
+    return row ?? null;
+  }
+
   public async findByIdForTenant(
     tenantId: string,
     messageId: string,

@@ -58,5 +58,24 @@ describe('tenantMiddleware (Unit Tests)', () => {
     const errArray = nextArray.mock.calls[0][0] as BadRequestError;
     expect(errArray).toBeInstanceOf(BadRequestError);
     expect(errArray.errorCode).toBe('INVALID_TENANT_ID');
+
+    const reqTooLong = createMockRequest('a'.repeat(129));
+    const nextTooLong = vi.fn();
+    tenantMiddleware(reqTooLong, res, nextTooLong as unknown as NextFunction);
+
+    const errTooLong = nextTooLong.mock.calls[0][0] as BadRequestError;
+    expect(errTooLong).toBeInstanceOf(BadRequestError);
+    expect(errTooLong.errorCode).toBe('INVALID_TENANT_ID');
+  });
+
+  it('accepts maximum 128-character tenantId header', () => {
+    const maxTenant = 't'.repeat(128);
+    const req = createMockRequest(maxTenant);
+    const next = vi.fn() as unknown as NextFunction;
+
+    tenantMiddleware(req, res, next);
+
+    expect(req.tenantId).toBe(maxTenant);
+    expect(next).toHaveBeenCalledWith();
   });
 });

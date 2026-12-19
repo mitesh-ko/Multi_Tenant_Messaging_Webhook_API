@@ -30,8 +30,12 @@ const envSchema = z.object({
   POSTGRES_POOL_MIN: z.coerce.number().int().min(0).default(2),
   POSTGRES_POOL_MAX: z.coerce.number().int().min(1).default(10),
 
-  // Webhook security (optional shared secret header)
+  // Webhook security & worker tuning
   WEBHOOK_SECRET: z.string().optional().default(''),
+  WEBHOOK_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(3),
+  WEBHOOK_BACKOFF_MS: z.coerce.number().int().min(10).default(1000),
+  WEBHOOK_SWEEPER_INTERVAL_MS: z.coerce.number().int().min(1000).default(15000),
+  WEBHOOK_SWEEPER_MIN_AGE_MS: z.coerce.number().int().min(0).default(5000),
 
   // Background worker mode inside API process (keep false when running standalone worker)
   RUN_EMBEDDED_WORKER: z
