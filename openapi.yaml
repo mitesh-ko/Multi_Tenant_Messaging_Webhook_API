@@ -1,0 +1,50 @@
+openapi: 3.0.0
+info:
+  title: Multi-Tenant Messaging Webhook API
+  version: 1.0.0
+  description: Multi-tenant messaging REST API and durable provider webhook pipeline backed by PostgreSQL 16, Redis, and BullMQ.
+servers:
+  - url: http://localhost:4000
+    description: Local Development Server
+tags:
+  - name: Health
+    description: Service health and readiness endpoints
+paths:
+  /health:
+    get:
+      summary: Service health check
+      tags:
+        - Health
+      responses:
+        '200':
+          description: Service and database are healthy
+        '503':
+          description: Service or database is unavailable
+  /healthz:
+    get:
+      summary: System health check alias
+      tags:
+        - Health
+      responses:
+        '200':
+          description: Service and database are healthy
+        '503':
+          description: Service or database is unavailable
+  /livez:
+    get:
+      summary: Liveness probe
+      tags:
+        - Health
+      responses:
+        '200':
+          description: Application process is alive
+  /readyz:
+    get:
+      summary: Readiness probe
+      tags:
+        - Health
+      responses:
+        '200':
+          description: Application is ready for traffic
+        '503':
+          description: Application is not ready
