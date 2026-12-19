@@ -11,7 +11,9 @@ export class WebhooksController {
     const providedSecret = typeof rawSecret === 'string' ? rawSecret : undefined;
     const body = req.body as ProviderWebhookDto;
 
-    const outcome = await this.service.ingestProviderWebhook(body, providedSecret);
+    const correlationId = typeof req.id === 'string' ? req.id : undefined;
+
+    const outcome = await this.service.ingestProviderWebhook(body, providedSecret, correlationId);
     ApiResponse.success(res, outcome.message, outcome.data, outcome.statusCode);
   };
 }

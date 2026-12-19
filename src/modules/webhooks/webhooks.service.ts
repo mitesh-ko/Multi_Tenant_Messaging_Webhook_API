@@ -33,6 +33,7 @@ interface ProcessedWebhookLogContext {
   previousStatus: MessageStatus;
   nextStatus: MessageStatus;
   result: WebhookTransitionResult;
+  correlationId?: string;
 }
 
 const isSecretMatch = (expected: string, provided: string): boolean => {
@@ -66,7 +67,8 @@ export class WebhooksService {
 
   public async ingestProviderWebhook(
     dto: ProviderWebhookDto,
-    providedSecret?: string
+    providedSecret?: string,
+    correlationId?: string
   ): Promise<WebhookIngestOutcome> {
     this.verifyWebhookSecret(providedSecret);
 
@@ -121,7 +123,10 @@ export class WebhooksService {
     try {
       await JobDispatcher.dispatch(
         WEBHOOK_EVENT_JOB_NAME,
-        { eventId: inserted.event_id },
+        {
+          eventId: inserted.event_id,
+          ...(correlationId ? { correlationId } : {}),
+        },
         {
           jobId: `webhook-${inserted.event_id}`,
           attempts: env.WEBHOOK_MAX_ATTEMPTS,
@@ -137,6 +142,7 @@ export class WebhooksService {
           eventId: inserted.event_id,
           messageId: inserted.message_id,
           tenantId: message.tenant_id,
+          ...(correlationId ? { correlationId } : {}),
           err: error instanceof Error ? error.message : String(error),
         },
         'Failed to enqueue webhook job immediately; pending sweeper will recover it'
@@ -159,9 +165,10 @@ export class WebhooksService {
 
   public async processWebhookEvent(
     eventId: string,
-    context: { attempt: number; maxAttempts: number }
+    context: { attempt: number; maxAttempts: number; correlationId?: string }
   ): Promise<void> {
     const startNs = process.hrtime.bigint();
+    const correlationMeta = context.correlationId ? { correlationId: context.correlationId } : {};
 
     try {
       const processedContext =
@@ -219,6 +226,7 @@ export class WebhooksService {
             previousStatus: message.status,
             nextStatus: decision.nextStatus,
             result: decision.result,
+            ...correlationMeta,
           };
         });
 
@@ -240,7 +248,11 @@ export class WebhooksService {
         });
       } catch (recordErr) {
         logger.error(
-          { eventId, err: recordErr instanceof Error ? recordErr.message : String(recordErr) },
+          {
+            eventId,
+            ...correlationMeta,
+            err: recordErr instanceof Error ? recordErr.message : String(recordErr),
+          },
           'Failed to persist webhook event failure state'
         );
       }
@@ -251,10 +263,15 @@ export class WebhooksService {
             eventId,
             error: errorMessage,
             attempts: context.attempt,
+            ...correlationMeta,
           });
         } catch (dlqErr) {
           logger.error(
-            { eventId, err: dlqErr instanceof Error ? dlqErr.message : String(dlqErr) },
+            {
+              eventId,
+              ...correlationMeta,
+              err: dlqErr instanceof Error ? dlqErr.message : String(dlqErr),
+            },
             'Failed to move exhausted webhook event to DLQ'
           );
         }

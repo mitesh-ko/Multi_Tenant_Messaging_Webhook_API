@@ -502,6 +502,10 @@ describe('Provider Webhook Ingest & Worker Integration Tests', () => {
     const messageId = await createTestMessage();
     vi.spyOn(env, 'WEBHOOK_SECRET', 'get').mockReturnValue('provider-secret-123');
 
+    const invalidBodyForbidden = await request(app).post('/api/v1/webhooks/provider').send({});
+    expect(invalidBodyForbidden.status).toBe(403);
+    expect(invalidBodyForbidden.body.errorCode).toBe('INVALID_WEBHOOK_SECRET');
+
     const forbidden = await request(app).post('/api/v1/webhooks/provider').send({
       eventId: 'evt-sec-1',
       messageId,

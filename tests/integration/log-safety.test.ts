@@ -165,8 +165,10 @@ describe('HTTP & Webhook Log Safety Integration Tests', () => {
     expect(createRes.status).toBe(201);
     const messageId = createRes.body.data.id as string;
 
+    const correlationId = 'req-corr-trace-001';
     const webhookRes = await request(app)
       .post('/api/v1/webhooks/provider')
+      .set('x-request-id', correlationId)
       .set('x-webhook-secret', webhookSecret)
       .set('authorization', authHeader)
       .send({
@@ -176,6 +178,7 @@ describe('HTTP & Webhook Log Safety Integration Tests', () => {
         occurredAt: '2026-10-16T08:30:00.000Z',
       });
     expect(webhookRes.status).toBe(202);
+    expect(webhookRes.headers['x-request-id']).toBe(correlationId);
 
     await waitFor(() => eventsStore.get('evt-log-safe-1')?.state === 'PROCESSED');
 
@@ -195,5 +198,13 @@ describe('HTTP & Webhook Log Safety Integration Tests', () => {
 
     expect(allLogsJoined).toContain('"[REDACTED]"');
     expect(allLogsJoined).toContain('Processed provider webhook event');
+    const workerLogLine = capturedLogs.find((line) =>
+      line.includes('Processed provider webhook event')
+    );
+    expect(workerLogLine).toBeDefined();
+    expect(JSON.parse(workerLogLine!)).toMatchObject({
+      correlationId,
+      eventId: 'evt-log-safe-1',
+    });
   });
 });

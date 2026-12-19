@@ -4,6 +4,7 @@ export const WEBHOOK_EVENT_JOB_NAME = 'webhook:process-event';
 
 export interface WebhookEventJobPayload {
   eventId: string;
+  correlationId?: string;
 }
 
 export class WebhookEventHandler implements IJobHandler<WebhookEventJobPayload, void> {
@@ -14,6 +15,7 @@ export class WebhookEventHandler implements IJobHandler<WebhookEventJobPayload, 
     await webhooksService.processWebhookEvent(payload.eventId, {
       attempt: context.attemptsMade + 1,
       maxAttempts: context.maxAttempts,
+      correlationId: payload.correlationId,
     });
   }
 }

@@ -153,6 +153,32 @@ curl -i -X POST http://localhost:4000/api/v1/messages \
   }'
 ```
 
+Sample `201 Created` response:
+
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "message": "Message queued successfully",
+  "data": {
+    "id": "01JAH9Z8R2M7K4P6Q9W3X5Y1B2",
+    "tenantId": "tenant-a",
+    "conversationId": "conv-100",
+    "to": "+919876543210",
+    "text": "Your Order has shipped",
+    "status": "QUEUED",
+    "createdAt": "2026-10-16T08:25:00.123Z",
+    "sentAt": null,
+    "deliveredAt": null,
+    "readAt": null,
+    "failedAt": null,
+    "updatedAt": "2026-10-16T08:25:00.123Z",
+    "version": 1
+  },
+  "timestamp": "2026-10-16T08:25:00.125Z"
+}
+```
+
 ### 2. Get Message Details & Cross-Tenant Non-Leakage (`404`)
 
 ```bash
@@ -163,6 +189,18 @@ curl -i http://localhost:4000/api/v1/messages/<messageId> \
 # Different tenant -> 404 Not Found (never 403)
 curl -i http://localhost:4000/api/v1/messages/<messageId> \
   -H "x-tenant-id: tenant-b"
+```
+
+Sample `404 Not Found` response:
+
+```json
+{
+  "success": false,
+  "statusCode": 404,
+  "message": "Message '01JAH9Z8R2M7K4P6Q9W3X5Y1B2' was not found",
+  "errorCode": "NOT_FOUND",
+  "timestamp": "2026-10-16T08:26:00.000Z"
+}
 ```
 
 ### 3. List Conversation History (Cursor Pagination)
@@ -176,6 +214,38 @@ curl -i "http://localhost:4000/api/v1/conversations/conv-100/messages?limit=20&c
   -H "x-tenant-id: tenant-a"
 ```
 
+Sample `200 OK` response:
+
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "message": "Conversation messages retrieved successfully",
+  "data": [
+    {
+      "id": "01JAH9Z8R2M7K4P6Q9W3X5Y1B2",
+      "tenantId": "tenant-a",
+      "conversationId": "conv-100",
+      "to": "+919876543210",
+      "text": "Your Order has shipped",
+      "status": "READ",
+      "createdAt": "2026-10-16T08:25:00.123Z",
+      "sentAt": "2026-10-16T08:25:05.000Z",
+      "deliveredAt": "2026-10-16T08:30:00.000Z",
+      "readAt": "2026-10-16T08:35:00.000Z",
+      "failedAt": null,
+      "updatedAt": "2026-10-16T08:35:00.100Z",
+      "version": 4
+    }
+  ],
+  "meta": {
+    "nextCursor": "eyJjcmVhdGVkQXQiOiIyMDI2LTEwLTE2VDA4OjI1OjAwLjEyM1oiLCJpZCI6IjAxSkFIOVo4UjJNN0s0UDZROVc3WDVZMUJCIiB9",
+    "hasMore": true
+  },
+  "timestamp": "2026-10-16T08:36:00.000Z"
+}
+```
+
 ### 4. Send Provider Webhook Event (`202 Accepted`)
 
 ```bash
@@ -187,6 +257,26 @@ curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
     "status": "DELIVERED",
     "occurredAt": "2026-10-16T08:30:00.000Z"
   }'
+```
+
+*(Note: `messageId` is validated as a 26-character monotonic ULID matching the `id` returned by `POST /api/v1/messages`.)*
+
+Sample `202 Accepted` response:
+
+```json
+{
+  "success": true,
+  "statusCode": 202,
+  "message": "Webhook event accepted for processing",
+  "data": {
+    "eventId": "evt-001",
+    "messageId": "01JAH9Z8R2M7K4P6Q9W3X5Y1B2",
+    "status": "DELIVERED",
+    "state": "PENDING",
+    "duplicate": false
+  },
+  "timestamp": "2026-10-16T08:30:00.050Z"
+}
 ```
 
 ### 5. Duplicate (`200 OK`) & Conflicting Payload (`409 Conflict`) Demo
@@ -211,6 +301,35 @@ curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
     "status": "READ",
     "occurredAt": "2026-10-16T08:35:00.000Z"
   }'
+```
+
+Sample `200 OK` (duplicate) and `409 Conflict` responses:
+
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "message": "Duplicate webhook event acknowledged",
+  "data": {
+    "eventId": "evt-001",
+    "messageId": "01JAH9Z8R2M7K4P6Q9W3X5Y1B2",
+    "status": "DELIVERED",
+    "state": "PROCESSED",
+    "result": "APPLIED",
+    "duplicate": true
+  },
+  "timestamp": "2026-10-16T08:30:05.000Z"
+}
+```
+
+```json
+{
+  "success": false,
+  "statusCode": 409,
+  "message": "Event 'evt-001' already exists with a different payload",
+  "errorCode": "WEBHOOK_PAYLOAD_CONFLICT",
+  "timestamp": "2026-10-16T08:35:01.000Z"
+}
 ```
 
 ### 6. Out-of-Order Webhook Demo (`READ` followed by `SENT`)
