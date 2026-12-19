@@ -1,6 +1,6 @@
 import rateLimit from 'express-rate-limit';
-import { env } from '../config/env.config.js';
-import { HttpStatus } from '../constants/http-status.js';
+import { env } from '#config/env.config.js';
+import { HttpStatus } from '#constants/http-status.js';
 
 // General API rate limiter
 export const apiRateLimiter = rateLimit({

@@ -1,7 +1,19 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { JobDispatcher, JobRegistry, IJobHandler } from '#shared/jobs/index.js';
+import { RedisManager } from '#config/redis.config.js';
 
 describe('JobDispatcher & Background Task System (Unit Tests)', () => {
+  beforeEach(() => {
+    JobRegistry.clear();
+    vi.spyOn(RedisManager, 'isRedisEnabled').mockReturnValue(false);
+  });
+
+  afterEach(async () => {
+    await JobDispatcher.close();
+    JobRegistry.clear();
+    vi.restoreAllMocks();
+  });
+
   it('should successfully dispatch a job and process it asynchronously in the background', async () => {
     let processed = false;
     let receivedPayload: { eventId: string } | null = null;

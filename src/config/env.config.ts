@@ -33,6 +33,12 @@ const envSchema = z.object({
   // Webhook security (optional shared secret header)
   WEBHOOK_SECRET: z.string().optional().default(''),
 
+  // Background worker mode inside API process (keep false when running standalone worker)
+  RUN_EMBEDDED_WORKER: z
+    .string()
+    .transform((val) => val === 'true')
+    .default('false'),
+
   // Redis
   REDIS_ENABLED: z
     .string()

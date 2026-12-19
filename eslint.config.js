@@ -1,29 +1,27 @@
-const eslintConfig = [
-    {
-        ignores: ['dist/**', 'node_modules/**', 'coverage/**', 'uploads/**'],
-    },
-    {
-        languageOptions: {
-            parserOptions: {
-                ecmaVersion: 2021, // same as es2021
-                sourceType: 'script', // 'module' if you use ESM imports/exports
-            },
-            globals: {
-                // Globals available in Node.js
-                process: 'readonly',
-                __dirname: 'readonly',
-                __filename: 'readonly',
-                module: 'readonly',
-                require: 'readonly',
-                exports: 'readonly',
-            },
-        },
-        rules: {
-            quotes: ['warn', 'single', {avoidEscape: true}],
-            indent: ['warn', 4],
-            'object-curly-spacing': ['warn', 'never'],
-        },
-    }
-];
+import js from '@eslint/js';
+import tseslint from 'typescript-eslint';
 
-export default eslintConfig;
+export default tseslint.config(
+  {
+    ignores: ['dist/**', 'node_modules/**', 'coverage/**', 'uploads/**', '.agents/**'],
+  },
+  js.configs.recommended,
+  ...tseslint.configs.recommended,
+  {
+    files: ['src/**/*.ts', 'tests/**/*.ts'],
+    rules: {
+      '@typescript-eslint/no-explicit-any': 'error',
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { argsIgnorePattern: '^_', varsIgnorePattern: '^_' },
+      ],
+      quotes: ['error', 'single', { avoidEscape: true }],
+    },
+  },
+  {
+    files: ['src/@types/**/*.ts'],
+    rules: {
+      '@typescript-eslint/no-namespace': 'off',
+    },
+  }
+);

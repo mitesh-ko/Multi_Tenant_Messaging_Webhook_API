@@ -1,5 +1,5 @@
 import { pinoHttp } from 'pino-http';
-import { logger } from '../config/logger.config.js';
+import { logger } from '#config/logger.config.js';
 import { IncomingMessage, ServerResponse } from 'http';
 import { Request } from 'express';
 

@@ -1,4 +1,27 @@
 services:
+  migrate:
+    image: messaging-webhook-api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: messaging_webhook_migrate
+    command: ["node", "dist/database/migrate.js"]
+    restart: "no"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      TZ: UTC
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-messaging_api}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - app_network
+
   api:
     image: messaging-webhook-api:latest
     build:
@@ -22,12 +45,13 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      RUN_EMBEDDED_WORKER: "false"
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-["http://localhost:3000","http://localhost:5173"]}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     networks:
@@ -57,8 +81,8 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     networks:

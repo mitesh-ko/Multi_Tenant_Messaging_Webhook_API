@@ -1,5 +1,5 @@
 import { AppError } from './app-error.js';
-import { HttpStatus } from '../constants/http-status.js';
+import { HttpStatus } from '#constants/http-status.js';
 
 export { AppError };
 
@@ -35,7 +35,7 @@ export class ConflictError extends AppError {
 
 export class ValidationError extends AppError {
   constructor(message = 'Validation failed', details?: unknown) {
-    super(message, HttpStatus.UNPROCESSABLE_ENTITY, 'VALIDATION_ERROR', details);
+    super(message, HttpStatus.BAD_REQUEST, 'VALIDATION_ERROR', details);
   }
 }
 

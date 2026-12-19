@@ -2,14 +2,13 @@ import { Response } from 'express';
 import { HttpStatus, HttpStatusCode } from '#constants/http-status.js';
 import { DateUtil } from './date.util.js';
 
-export interface PaginationMeta {
-  page: number;
-  limit: number;
-  total: number;
-  totalPages: number;
-  hasNextPage: boolean;
-  hasPrevPage: boolean;
+export interface PageInfo {
+  nextCursor: string | null;
+  hasMore: boolean;
+  limit?: number;
 }
+
+export type PaginationMeta = PageInfo | { pageInfo: PageInfo };
 
 export class ApiResponse {
   public static success<T>(
@@ -61,4 +60,3 @@ export class ApiResponse {
     });
   }
 }
-

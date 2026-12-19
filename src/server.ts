@@ -4,7 +4,6 @@ import { env } from '#config/env.config.js';
 import { Database } from '#config/database.config.js';
 import { RedisManager } from '#config/redis.config.js';
 import { logger } from '#config/logger.config.js';
-
 import { JobWorker, JobDispatcher } from '#shared/jobs/index.js';
 
 const startServer = async (): Promise<void> => {
@@ -15,8 +14,10 @@ const startServer = async (): Promise<void> => {
     // 2. Initialize Redis (if enabled)
     await RedisManager.connect();
 
-    // 3. Initialize Background Job Worker
-    await JobWorker.start();
+    // 3. Optionally start embedded worker (disabled by default when running dedicated worker)
+    if (env.RUN_EMBEDDED_WORKER) {
+      await JobWorker.start();
+    }
 
     // 4. Create Express App
     const app = createApp();
@@ -29,15 +30,21 @@ const startServer = async (): Promise<void> => {
           port: env.PORT,
           host: env.HOST,
           env: env.NODE_ENV,
+          embeddedWorker: env.RUN_EMBEDDED_WORKER,
           apiDocs: `http://localhost:${env.PORT}/api-docs`,
-          health: `http://localhost:${env.PORT}/healthz`,
+          health: `http://localhost:${env.PORT}/health`,
         },
-        `🚀 ${env.APP_NAME} server started successfully`
+        `${env.APP_NAME} server started successfully`
       );
     });
 
     // 6. Graceful Shutdown Handlers
-    const gracefulShutdown = async (signal: string) => {
+    let isShuttingDown = false;
+    const gracefulShutdown = async (signal: string): Promise<void> => {
+      if (isShuttingDown) {
+        return;
+      }
+      isShuttingDown = true;
       logger.info({ signal }, 'Graceful shutdown initiated...');
 
       const forceShutdownTimer = setTimeout(() => {
@@ -62,13 +69,14 @@ const startServer = async (): Promise<void> => {
           process.exit(1);
         }
       });
+
+      server.closeIdleConnections?.();
     };
 
+    process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+    process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
 
-    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-
-    // 6. Global Unhandled Errors
+    // 7. Global Unhandled Errors
     process.on('uncaughtException', (err: Error) => {
       logger.fatal({ err: { message: err.message, stack: err.stack } }, 'Uncaught Exception!');
       process.exit(1);
@@ -84,4 +92,4 @@ const startServer = async (): Promise<void> => {
   }
 };
 
-startServer();
+void startServer();

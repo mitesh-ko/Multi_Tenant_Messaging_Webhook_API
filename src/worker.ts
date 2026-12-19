@@ -11,7 +11,12 @@ const startWorker = async (): Promise<void> => {
 
     logger.info('Background worker process started');
 
-    const gracefulShutdown = async (signal: string) => {
+    let isShuttingDown = false;
+    const gracefulShutdown = async (signal: string): Promise<void> => {
+      if (isShuttingDown) {
+        return;
+      }
+      isShuttingDown = true;
       logger.info({ signal }, 'Worker graceful shutdown initiated...');
 
       const forceShutdownTimer = setTimeout(() => {

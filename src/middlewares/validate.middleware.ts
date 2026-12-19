@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { ZodTypeAny, ZodError } from 'zod';
-import { ValidationError } from '../errors/index.js';
+import { ValidationError } from '#errors/index.js';
 
 interface RequestValidationSchema {
   body?: ZodTypeAny;

@@ -1,4 +1,4 @@
-import { HttpStatusCode, HttpStatus } from '../constants/http-status.js';
+import { HttpStatusCode, HttpStatus } from '#constants/http-status.js';
 
 export class AppError extends Error {
   public readonly statusCode: HttpStatusCode;

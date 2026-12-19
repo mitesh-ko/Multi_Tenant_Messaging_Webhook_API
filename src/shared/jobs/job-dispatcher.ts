@@ -1,15 +1,28 @@
 import { Queue } from 'bullmq';
 import { randomUUID } from 'crypto';
-import { JobOptions, JobStatus } from './job.types.js';
+import { JobOptions, JobState, JobStatus } from './job.types.js';
 import { JobRegistry } from './job-registry.js';
 import { RedisManager } from '#config/redis.config.js';
 import { logger } from '#config/logger.config.js';
 import { DateUtil } from '#shared/utils/date.util.js';
 
+const KNOWN_JOB_STATES = new Set<JobState>([
+  'waiting',
+  'active',
+  'completed',
+  'failed',
+  'delayed',
+  'unknown',
+]);
+
+const toJobState = (state: string): JobState => {
+  return KNOWN_JOB_STATES.has(state as JobState) ? (state as JobState) : 'unknown';
+};
+
 export class JobDispatcher {
   private static defaultQueueName = 'app-tasks';
   private static bullQueue: Queue | null = null;
-  private static inMemoryJobs = new Map<string, JobStatus<any>>();
+  private static inMemoryJobs = new Map<string, JobStatus<unknown>>();
   private static readonly MAX_IN_MEMORY_JOBS = 200;
 
   private static getQueue(): Queue | null {
@@ -68,7 +81,7 @@ export class JobDispatcher {
 
       logger.info(
         { jobId: job.id, jobName, delay: options.delay, queue: this.defaultQueueName },
-        '🚀 Dispatched job to BullMQ queue'
+        'Dispatched job to BullMQ queue'
       );
 
       return job.id!;
@@ -78,7 +91,7 @@ export class JobDispatcher {
     const jobId = options.jobId || randomUUID();
     const now = DateUtil.toTimestamp();
 
-    const jobRecord: JobStatus = {
+    const jobRecord: JobStatus<unknown> = {
       id: jobId,
       name: jobName,
       state: options.delay ? 'delayed' : 'waiting',
@@ -92,7 +105,7 @@ export class JobDispatcher {
 
     logger.debug(
       { jobId, jobName, delay: options.delay },
-      '🚀 Dispatched job to in-memory async background worker'
+      'Dispatched job to in-memory async background worker'
     );
 
     const executeTask = () => {
@@ -124,9 +137,9 @@ export class JobDispatcher {
           jobRecord.progress = 100;
           jobRecord.returnValue = result;
           jobRecord.finishedAt = DateUtil.toTimestamp();
-        } catch (err: any) {
+        } catch (err: unknown) {
           jobRecord.state = 'failed';
-          jobRecord.failedReason = err?.message || 'Unknown job failure';
+          jobRecord.failedReason = err instanceof Error ? err.message : 'Unknown job failure';
           jobRecord.finishedAt = DateUtil.toTimestamp();
           logger.error({ jobId, jobName, err }, 'In-memory background job execution failed');
         }
@@ -145,7 +158,7 @@ export class JobDispatcher {
   /**
    * Track the current status of a background job by ID.
    */
-  public static async getStatus(jobId: string): Promise<JobStatus | null> {
+  public static async getStatus(jobId: string): Promise<JobStatus<unknown> | null> {
     const queue = this.getQueue();
 
     if (queue) {
@@ -157,7 +170,7 @@ export class JobDispatcher {
       return {
         id: job.id!,
         name: job.name,
-        state: state as any,
+        state: toJobState(state),
         progress: typeof job.progress === 'number' ? job.progress : 0,
         data: job.data,
         returnValue: job.returnvalue,
@@ -184,7 +197,7 @@ export class JobDispatcher {
     this.inMemoryJobs.clear();
   }
 
-  private static saveInMemoryJob(job: JobStatus): void {
+  private static saveInMemoryJob(job: JobStatus<unknown>): void {
     if (this.inMemoryJobs.size >= this.MAX_IN_MEMORY_JOBS) {
       const firstKey = this.inMemoryJobs.keys().next().value;
       if (firstKey) this.inMemoryJobs.delete(firstKey);

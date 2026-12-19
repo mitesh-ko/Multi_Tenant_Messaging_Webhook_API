@@ -21,9 +21,10 @@ export async function up(knex: Knex): Promise<void> {
     table.timestamp('processed_at', { useTz: true }).nullable();
 
     table.index(['state', 'received_at'], 'idx_webhook_events_state_received_at');
+    table.index(['message_id'], 'idx_webhook_events_message_id');
   });
 
-  await knex.raw(`
+  await knex.raw(`  
     ALTER TABLE webhook_events
     ADD CONSTRAINT chk_webhook_events_status
     CHECK (status IN ('SENT', 'DELIVERED', 'READ', 'FAILED'))

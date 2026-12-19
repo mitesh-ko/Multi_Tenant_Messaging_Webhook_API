@@ -1,9 +1,9 @@
 import { Request, Response, NextFunction } from 'express';
-import { AppError } from '../errors/app-error.js';
-import { ApiResponse } from '../shared/utils/api-response.js';
-import { HttpStatus } from '../constants/http-status.js';
-import { env } from '../config/env.config.js';
-import { logger } from '../config/logger.config.js';
+import { AppError } from '#errors/app-error.js';
+import { ApiResponse } from '#shared/utils/api-response.js';
+import { HttpStatus } from '#constants/http-status.js';
+import { env } from '#config/env.config.js';
+import { logger } from '#config/logger.config.js';
 
 export const errorHandler = (
   err: Error | AppError,
@@ -11,13 +11,12 @@ export const errorHandler = (
   res: Response,
   _next: NextFunction
 ): void => {
-  // If response was already sent, delegate to Express default handler
   if (res.headersSent) {
     return;
   }
 
-  // 1. Operational AppErrors
-  if (err instanceof AppError) {
+  // 1. Operational AppErrors (safe to expose message & validation details)
+  if (err instanceof AppError && err.isOperational) {
     ApiResponse.error(
       res,
       err.message,
@@ -35,7 +34,7 @@ export const errorHandler = (
     return;
   }
 
-  // 3. Unhandled Server Exceptions (500)
+  // 3. Unhandled / Non-Operational Server Exceptions (500)
   logger.error(
     {
       err: {

@@ -67,14 +67,26 @@ export class RedisManager {
   }
 
   public static async disconnect(): Promise<void> {
-    if (this.client && this.isConnected) {
+    if (!this.client) {
+      return;
+    }
+
+    const client = this.client;
+    this.client = null;
+
+    if (this.isConnected) {
       try {
-        await this.client.quit();
+        await client.quit();
         this.isConnected = false;
         logger.info('Redis client disconnected gracefully');
       } catch (error) {
+        this.isConnected = false;
+        client.disconnect();
         logger.error({ error }, 'Error while disconnecting Redis client');
       }
+    } else {
+      client.disconnect();
+      this.isConnected = false;
     }
   }
 

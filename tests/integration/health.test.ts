@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import request from 'supertest';
 import { createApp } from '#src/app.js';
 import { Database } from '#config/database.config.js';
+import { RedisManager } from '#config/redis.config.js';
 
 describe('Health & App Integration Tests', () => {
   const app = createApp();
@@ -12,6 +13,7 @@ describe('Health & App Integration Tests', () => {
 
   it('GET /health should return 200 when database is healthy', async () => {
     vi.spyOn(Database, 'isHealthy').mockResolvedValue(true);
+    vi.spyOn(RedisManager, 'isHealthy').mockResolvedValue(true);
 
     const res = await request(app).get('/health');
 
@@ -24,6 +26,7 @@ describe('Health & App Integration Tests', () => {
 
   it('GET /health should return 503 when database is down', async () => {
     vi.spyOn(Database, 'isHealthy').mockResolvedValue(false);
+    vi.spyOn(RedisManager, 'isHealthy').mockResolvedValue(true);
 
     const res = await request(app).get('/health');
 
@@ -34,6 +37,7 @@ describe('Health & App Integration Tests', () => {
 
   it('GET /healthz should return 200 with service status', async () => {
     vi.spyOn(Database, 'isHealthy').mockResolvedValue(true);
+    vi.spyOn(RedisManager, 'isHealthy').mockResolvedValue(true);
 
     const res = await request(app).get('/healthz');
 

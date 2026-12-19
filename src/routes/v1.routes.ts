@@ -1,8 +1,8 @@
 import { Router } from 'express';
-import healthRoutes from '#modules/health/health.route.js';
+import messagesRoutes from '#modules/messages/messages.route.js';
 
 const router = Router();
 
-router.use('/', healthRoutes);
+router.use('/', messagesRoutes);
 
 export default router;

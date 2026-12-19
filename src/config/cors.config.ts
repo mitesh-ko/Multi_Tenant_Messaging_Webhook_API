@@ -1,15 +1,17 @@
 import { CorsOptions } from 'cors';
-import { env } from './env.config.js';
+import { env } from '#config/env.config.js';
 
 const parseAllowedOrigins = (originsInput: string): string[] => {
   try {
-    const parsed = JSON.parse(originsInput);
+    const parsed: unknown = JSON.parse(originsInput);
     if (Array.isArray(parsed)) {
-      return parsed.map((item) => String(item).trim());
+      return parsed.map((item) => String(item).trim()).filter(Boolean);
     }
   } catch {
-    // If not JSON array, parse comma-separated
-    return originsInput.split(',').map((item) => item.trim());
+    return originsInput
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
   }
   return [
     'http://localhost:3000',
@@ -20,8 +22,8 @@ const parseAllowedOrigins = (originsInput: string): string[] => {
   ];
 };
 
-const allowedOrigins = parseAllowedOrigins(env.CORS_ORIGIN);
-// Ensure backend self-origin is always allowed for interactive API documentation
+const allowedOrigins = parseAllowedOrigins(env.CORS_ORIGIN).filter((origin) => origin !== '*');
+
 if (!allowedOrigins.includes(`http://localhost:${env.PORT}`)) {
   allowedOrigins.push(`http://localhost:${env.PORT}`);
 }
@@ -33,14 +35,16 @@ export const corsOptions: CorsOptions = {
   origin: (origin, callback) => {
     // Allow non-browser requests (Postman, curl, server-to-server)
     if (!origin) {
-      return callback(null, true);
+      callback(null, true);
+      return;
     }
 
-    if (allowedOrigins.includes(origin) || allowedOrigins.includes('*')) {
-      return callback(null, true);
+    if (allowedOrigins.includes(origin)) {
+      callback(null, true);
+      return;
     }
 
-    return callback(new Error(`Origin '${origin}' not allowed by CORS policy`), false);
+    callback(null, false);
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -55,5 +59,5 @@ export const corsOptions: CorsOptions = {
     'X-Webhook-Secret',
   ],
   exposedHeaders: ['Content-Range', 'X-Content-Range', 'X-Request-Id'],
-  maxAge: 86400, // 24 hours preflight cache
+  maxAge: 86400,
 };
