@@ -1,8 +1,10 @@
 # Multi-Tenant Messaging Webhook API
 
-A multi-tenant messaging REST API and durable provider-webhook pipeline built with **Node.js 22, Express, TypeScript (strict), PostgreSQL 16, Redis, and BullMQ**, following a strict **3-Tier Layered Architecture** (`Controller -> Service -> Repository`).
+A production-oriented multi-tenant messaging REST API and durable provider-webhook pipeline built with **Node.js 22, Express, TypeScript (strict), PostgreSQL 16, Redis, and BullMQ**, following a strict **3-Tier Layered Architecture** (`Controller -> Service -> Repository`).
 
-> **Project Status (Phase 1 Foundation Complete):** Core Express + TypeScript server, error/validation pipeline, Pino structured logging, BullMQ dispatcher/worker, PostgreSQL 16 + Knex setup and migrations (`messages`, `webhook_events`), `x-tenant-id` middleware, `/health` DB probe, and Docker Compose (`postgres`, `redis`, `api`, `worker`) are implemented. Feature modules (`messages`, `webhooks`), token-bucket rate limiting, and `/metrics` are planned for Phases 2–6.
+- **System Design & Architecture Notes:** [docs/DESIGN.md](./docs/DESIGN.md)
+- **OpenAPI 3.0 Specification:** [openapi.yaml](./openapi.yaml) (also served interactively at `/docs` and `/api-docs`)
+- **Postman Collection (v2.1.0):** [postman_collection.json](./postman_collection.json)
 
 ---
 
@@ -11,14 +13,14 @@ A multi-tenant messaging REST API and durable provider-webhook pipeline built wi
 Providers send delivery-status webhook events (`SENT`, `DELIVERED`, `READ`, `FAILED`) that may be retried, duplicated, arrive concurrently, or arrive out of order.
 
 **Guiding Principles**
-- **PostgreSQL is the single source of truth:** Nothing is acknowledged before it is committed (`INSERT ... ON CONFLICT DO NOTHING`).
-- **Redis is a delivery and throttling mechanism only:** Wiping Redis loses no committed data; a repeatable sweeper re-enqueues stuck `PENDING` events (inbox/outbox pattern).
+- **PostgreSQL is the single source of truth:** Nothing is acknowledged before it is committed (`INSERT ... ON CONFLICT (event_id) DO NOTHING`).
+- **Redis is a delivery and throttling mechanism only:** Wiping Redis loses no committed data; a repeatable sweeper (`webhook:sweep-pending`) re-enqueues stuck `PENDING` events (inbox/outbox pattern).
 - **Strict 3-Tier Layering:**
   - **Controller:** HTTP transport, parameter extraction, `ApiResponse` formatting.
-  - **Service:** Domain invariants, status transition rules, transaction boundaries, typed `AppError` subclasses.
-  - **Repository:** SQL/Knex queries, row locking (`SELECT ... FOR UPDATE`), tenant isolation.
+  - **Service:** Domain invariants, status transition rules, ULID generation, payload hashing, transaction boundaries, typed `AppError` subclasses.
+  - **Repository:** SQL/Knex queries, row locking (`SELECT ... FOR UPDATE`), `ON CONFLICT` upserts, tenant isolation (`WHERE tenant_id = ?`).
 
-```
+```text
                          ┌─────────────────────────────────────┐
                          │           HTTP Request              │
                          └──────────────────┬──────────────────┘
@@ -36,8 +38,8 @@ Providers send delivery-status webhook events (`SENT`, `DELIVERED`, `READ`, `FAI
 ┌───────────────────────────────────────┐   ┌───────────────────────────────────┐
 │ Messages Controller -> Service ->     │   │ Webhooks Controller -> Service -> │
 │ Repository                            │   │ Repository                        │
-│ • ULID ID generation                  │   │ • Lookup message (404 if unknown) │
-│ • Insert message (status: QUEUED)     │   │ • Compute payload SHA-256 hash    │
+│ • Monotonic ULID ID generation        │   │ • Lookup message (404 if unknown) │
+│ • Insert message (status: QUEUED)     │   │ • Compute canonical SHA-256 hash  │
 │ • Keyset cursor pagination            │   │ • INSERT webhook_events (PENDING) │
 └───────────────────┬───────────────────┘   │   ON CONFLICT (event_id) DO NOTHING│
                     │                       │ • New -> enqueue BullMQ -> 202    │
@@ -49,9 +51,9 @@ Providers send delivery-status webhook events (`SENT`, `DELIVERED`, `READ`, `FAI
              │ (Truth Store)│◄────────────────┐
              └──────────────┘                 │
                                               │ BEGIN
-                                              │ SELECT message FOR UPDATE
+                                              │ SELECT webhook_event & message FOR UPDATE
              ┌──────────────┐   BullMQ Job    │ Apply rank transition rules
-             │    Redis     ├────────────────►│ Update message + event result
+             │    Redis     ├────────────────►│ Update message (version + 1) & event
              │ Queue & Rate │                 │ COMMIT (retry/backoff -> DLQ)
              │   Limiter    │◄────────────────┤
              └──────────────┘  Sweeper Job    │
@@ -60,28 +62,14 @@ Providers send delivery-status webhook events (`SENT`, `DELIVERED`, `READ`, `FAI
 
 ---
 
-## 2. Tech Stack
+## 2. Prerequisites
 
-| Concern | Choice | Purpose |
-| :--- | :--- | :--- |
-| **Runtime** | Node.js 22, TypeScript 5.8 (strict), Express 4 | Type-safe HTTP server & ESM build (`tsx` / `tsup`) |
-| **Database** | PostgreSQL 16 | Transactions, `SELECT ... FOR UPDATE`, `ON CONFLICT` |
-| **Migrations / Queries** | Knex | Reproducible SQL schema & migrations (`npm run migrate`) |
-| **Validation** | Zod | Strict DTO & environment validation |
-| **Queue** | BullMQ on Redis | Async webhook processing, exponential backoff, DLQ |
-| **Rate Limiting** | Token bucket (Redis Lua + in-memory fallback) *(Phase 4)* | Atomic per-tenant & per-IP throttling |
-| **Logging** | Pino + `pino-http` | Structured JSON logs, correlation IDs, field redaction |
-| **Metrics** | `prom-client` at `/metrics` *(Phase 4)* | Event counters, queue depth, latency |
-| **Testing** | Vitest + Supertest + Testcontainers *(Phase 5)* | Unit tests + real Postgres & Redis integration tests |
-| **Packaging** | Docker + Docker Compose | Multi-stage Alpine container & local stack |
+- **Node.js** `22+`
+- **Docker** & **Docker Compose** (for PostgreSQL 16, Redis 7.2, and Testcontainers integration tests)
 
 ---
 
-## 3. Prerequisites & Setup
-
-### Prerequisites
-- **Node.js** `22+`
-- **Docker** & **Docker Compose** (for PostgreSQL 16 and Redis 7.2)
+## 3. Install, Configure, Migrate, Run & Test
 
 ### Install & Configure
 
@@ -93,53 +81,66 @@ npm install
 cp .env.example .env
 ```
 
-### Run & Migration Commands
+### Docker Compose (Recommended Full Stack)
 
 ```bash
-# Start Postgres, Redis, API, and Worker containers
+# Start Postgres, Redis, run migrations automatically, and boot API + Worker containers
 docker compose up -d --build
+```
 
-# Run database migrations
+The Compose stack executes `node dist/database/migrate.js` before starting `api` (`:4000`) and `worker` (metrics on `:9091` inside the Docker network).
+
+### Local Development & Production Commands
+
+```bash
+# Run database migrations (development via tsx)
 npm run migrate
 
-# Start API or worker in dev watch mode
+# Run database migrations (production build)
+npm run migrate:prod
+
+# Roll back the last migration batch
+npm run migrate:rollback
+
+# Start API and standalone Worker in dev watch mode
 npm run dev
 npm run dev:worker
 
 # Build production bundle (dist/server.js, dist/worker.js, dist/database/migrate.js)
 npm run build
 
-# Start built server or worker
+# Start built server and worker
 npm start
 npm run start:worker
 
-# Typecheck, lint, and test
+# Typecheck, lint, and run tests
 npm run typecheck
 npm run lint
-npm run test
+npm test
 npm run test:watch
 npm run test:coverage
 ```
 
 ---
 
-## 4. API Reference & Examples
+## 4. API Reference & `curl` Examples
 
-All success responses use the `ApiResponse` envelope (`success`, `statusCode`, `message`, `data`, optional `meta`, `timestamp`). Errors return `success: false`, `statusCode`, `message`, `errorCode`, optional `errors`/`details`, and the `X-Request-Id` response header.
+All success responses use the `ApiResponse` envelope (`success`, `statusCode`, `message`, `data`, optional `meta`, `timestamp`). Errors return `success: false`, `statusCode`, `message`, `errorCode`, optional `errors`, and the `X-Request-Id` response header.
 
-| Endpoint | Method | Success | Error Responses | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| `/health`, `/healthz`, `/livez`, `/readyz` | `GET` | `200` (`status`, DB check) | `503` when DB/service unhealthy | Implemented |
-| `/docs`, `/api-docs`, `/openapi.yaml` | `GET` | `200` | `404` if spec missing | Implemented |
-| `/metrics` | `GET` | `200` Prometheus text | — | Planned (Phase 4) |
-| `/api/v1/messages` | `POST` | `201` created message (`QUEUED`) | `400` validation, `403` tenant mismatch, `429` rate limit | Planned (Phase 2) |
-| `/api/v1/conversations/:conversationId/messages` | `GET` | `200` items + `pageInfo` (`nextCursor`, `hasMore`) | `400` invalid cursor/limit | Planned (Phase 2) |
-| `/api/v1/messages/:messageId` | `GET` | `200` message details & timestamps | `404` unknown or cross-tenant | Planned (Phase 2) |
-| `/api/v1/webhooks/provider` | `POST` | `202` accepted, `200` duplicate | `400` invalid, `404` unknown message, `409` payload conflict, `429` rate limit | Planned (Phase 3) |
+| Endpoint | Method | Success | Error Responses |
+| :--- | :--- | :--- | :--- |
+| `/api/v1/messages` | `POST` | `201` created message (`QUEUED`) | `400` validation / missing tenant, `403` `TENANT_MISMATCH`, `413` payload too large, `429` rate limit |
+| `/api/v1/messages/:messageId` | `GET` | `200` message details & timestamps | `400` invalid ULID / tenant, `404` unknown or cross-tenant, `429` rate limit |
+| `/api/v1/conversations/:conversationId/messages` | `GET` | `200` array + `meta` (`nextCursor`, `hasMore`) | `400` invalid cursor/limit/tenant, `404` unknown or cross-tenant, `429` rate limit |
+| `/api/v1/webhooks/provider` | `POST` | `202` accepted, `200` duplicate | `400` validation, `403` `INVALID_WEBHOOK_SECRET`, `404` unknown message, `409` `WEBHOOK_PAYLOAD_CONFLICT`, `413` payload too large, `429` rate limit |
+| `/health`, `/healthz` | `GET` | `200` (`healthy` or `degraded`) | `503` when database is down (`unhealthy`) |
+| `/livez` | `GET` | `200` `{ status: "alive" }` | — |
+| `/readyz` | `GET` | `200` ready | `503` (`NOT_READY`) when database is down |
+| `/metrics` | `GET` | `200` Prometheus text exposition | — |
+| `/docs`, `/api-docs`, `/openapi.yaml` | `GET` | `200` Stoplight Elements UI / YAML | `404` if `openapi.yaml` missing |
 
-### Example `curl` Commands *(Target API)*
+### 1. Create a Message (`201 Created`)
 
-#### 1. Create a Message
 ```bash
 curl -i -X POST http://localhost:4000/api/v1/messages \
   -H "Content-Type: application/json" \
@@ -152,23 +153,31 @@ curl -i -X POST http://localhost:4000/api/v1/messages \
   }'
 ```
 
-#### 2. Get Message Details & Timestamps
+### 2. Get Message Details & Cross-Tenant Non-Leakage (`404`)
+
 ```bash
+# Same tenant -> 200 OK
 curl -i http://localhost:4000/api/v1/messages/<messageId> \
   -H "x-tenant-id: tenant-a"
+
+# Different tenant -> 404 Not Found (never 403)
+curl -i http://localhost:4000/api/v1/messages/<messageId> \
+  -H "x-tenant-id: tenant-b"
 ```
 
-#### 3. List Conversation History (Cursor Pagination)
+### 3. List Conversation History (Cursor Pagination)
+
 ```bash
 curl -i "http://localhost:4000/api/v1/conversations/conv-100/messages?limit=20" \
   -H "x-tenant-id: tenant-a"
 
-# Next page using returned nextCursor
+# Next page using meta.nextCursor
 curl -i "http://localhost:4000/api/v1/conversations/conv-100/messages?limit=20&cursor=<nextCursor>" \
   -H "x-tenant-id: tenant-a"
 ```
 
-#### 4. Send Provider Webhook Event
+### 4. Send Provider Webhook Event (`202 Accepted`)
+
 ```bash
 curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
   -H "Content-Type: application/json" \
@@ -180,9 +189,10 @@ curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
   }'
 ```
 
-#### 5. Duplicate Webhook Demo (Same `eventId` & Payload -> `200`, No Re-application)
+### 5. Duplicate (`200 OK`) & Conflicting Payload (`409 Conflict`) Demo
+
 ```bash
-# Re-sending evt-001 returns 200 with duplicate: true
+# Re-sending identical evt-001 returns 200 OK with data.duplicate: true (no re-application)
 curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
   -H "Content-Type: application/json" \
   -d '{
@@ -192,7 +202,7 @@ curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
     "occurredAt": "2026-10-16T08:30:00.000Z"
   }'
 
-# Re-using evt-001 with a different payload returns 409 Conflict
+# Re-using evt-001 with a different payload returns 409 Conflict (WEBHOOK_PAYLOAD_CONFLICT)
 curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
   -H "Content-Type: application/json" \
   -d '{
@@ -203,7 +213,8 @@ curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
   }'
 ```
 
-#### 6. Out-of-Order Webhook Demo (`READ` followed by `SENT`)
+### 6. Out-of-Order Webhook Demo (`READ` followed by `SENT`)
+
 ```bash
 # 1) Advance message to READ
 curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
@@ -215,7 +226,7 @@ curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
     "occurredAt": "2026-10-16T08:35:00.000Z"
   }'
 
-# 2) Late SENT arrives after READ -> message stays READ, event recorded as IGNORED_STALE
+# 2) Late SENT arrives after READ -> message stays READ, event recorded as IGNORED_STALE, sent_at backfilled once
 curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
   -H "Content-Type: application/json" \
   -d '{
@@ -230,119 +241,143 @@ curl -i -X POST http://localhost:4000/api/v1/webhooks/provider \
 
 ## 5. Database Schema & Indexes
 
-### `messages`
+### `messages` (`202612190001_create_messages.ts`)
+
 | Column | Type / Notes |
 | :--- | :--- |
-| `id` | ULID (Primary Key) |
-| `tenant_id` | Tenant identifier (indexed in all lookups) |
-| `conversation_id` | Conversation identifier |
-| `to_number` | Recipient phone number |
-| `body` | Message text |
-| `status` | `QUEUED`, `SENT`, `DELIVERED`, `READ`, `FAILED` |
-| `created_at`, `sent_at`, `delivered_at`, `read_at`, `failed_at`, `updated_at` | UTC timestamps (status timestamps backfilled once via `COALESCE`) |
-| `version` | Integer incremented on every update (optimistic concurrency) |
+| `id` | `VARCHAR(26)` ULID (Primary Key) |
+| `tenant_id` | `VARCHAR(128)` NOT NULL — tenant identifier scoped in all reads |
+| `conversation_id` | `VARCHAR(128)` NOT NULL — conversation identifier |
+| `to_number` | `VARCHAR(32)` NOT NULL — E.164 recipient phone number |
+| `body` | `TEXT` NOT NULL — message text |
+| `status` | `VARCHAR(20)` CHECK (`QUEUED`, `SENT`, `DELIVERED`, `READ`, `FAILED`) |
+| `created_at`, `sent_at`, `delivered_at`, `read_at`, `failed_at`, `updated_at` | `TIMESTAMPTZ(3)` UTC timestamps (millisecond precision matching JS `Date`/cursor strings; status timestamps set once via `COALESCE`) |
+| `version` | `INTEGER` NOT NULL DEFAULT `1` — incremented on every status update (optimistic concurrency) |
 
 **Indexes:**
-- `(tenant_id, conversation_id, created_at, id)` — stable keyset cursor pagination
-- `(tenant_id, id)` — tenant-scoped message lookup
+- `idx_messages_tenant_conv_created_id` on `(tenant_id, conversation_id, created_at, id)` — stable keyset cursor pagination
+- `idx_messages_tenant_id` on `(tenant_id, id)` — tenant-scoped message lookup
 
-### `webhook_events`
+### `webhook_events` (`202612190002_create_webhook_events.ts`)
+
 | Column | Type / Notes |
 | :--- | :--- |
-| `event_id` | Unique provider event ID |
-| `message_id` | Referenced message ID |
-| `status` | Incoming status (`SENT`, `DELIVERED`, `READ`, `FAILED`) |
-| `occurred_at` | Provider event timestamp |
-| `received_at` | Ingestion timestamp |
-| `payload_hash` | SHA-256 hash of canonical payload (detects `eventId` payload mismatch -> `409`) |
-| `state` | `PENDING`, `PROCESSING`, `PROCESSED`, `DEAD` |
-| `result` | `APPLIED`, `IGNORED_STALE`, `IGNORED_INVALID_TRANSITION` |
-| `attempts`, `last_error`, `processed_at` | Retry tracking and completion timestamp |
+| `id` | `BIGSERIAL` Primary Key |
+| `event_id` | `VARCHAR(128)` NOT NULL UNIQUE (`uq_webhook_events_event_id`) |
+| `message_id` | `VARCHAR(26)` NOT NULL REFERENCES `messages(id)` ON DELETE CASCADE |
+| `status` | `VARCHAR(20)` CHECK (`SENT`, `DELIVERED`, `READ`, `FAILED`) |
+| `occurred_at` | `TIMESTAMPTZ` NOT NULL — provider event timestamp |
+| `received_at` | `TIMESTAMPTZ` NOT NULL DEFAULT `now()` — ingestion timestamp |
+| `payload_hash` | `VARCHAR(64)` NOT NULL — SHA-256 hex digest of canonical payload (`409` conflict detection) |
+| `state` | `VARCHAR(20)` CHECK (`PENDING`, `PROCESSING`, `PROCESSED`, `DEAD`) |
+| `result` | `VARCHAR(40)` CHECK NULL or (`APPLIED`, `IGNORED_STALE`, `IGNORED_INVALID_TRANSITION`) |
+| `attempts`, `last_error`, `processed_at` | Retry counter, truncated error text, and `TIMESTAMPTZ` completion timestamp |
 
 **Indexes:**
-- Unique index on `(event_id)` — atomic deduplication via `INSERT ... ON CONFLICT (event_id) DO NOTHING`
-- `(state, received_at)` — efficient lookup for the pending-event sweeper
+- `uq_webhook_events_event_id` unique constraint on `(event_id)` — atomic deduplication via `INSERT ... ON CONFLICT (event_id) DO NOTHING`
+- `idx_webhook_events_state_received_at` on `(state, received_at)` — pending-event sweeper scan
+- `idx_webhook_events_message_id` on `(message_id)` — foreign-key join/cascade lookup
 
 ---
 
 ## 6. Status Transition Rules
 
-Ordering uses **status rank**, not `occurredAt`. `occurredAt` only populates status timestamp columns once (`COALESCE`), so a late `SENT` event backfills `sent_at` without regressing the message's status.
+Ordering uses **status rank**, never `occurredAt`. `occurredAt` only populates status timestamp columns once (`COALESCE`), so a late `SENT` event backfills `sent_at` (if `NULL`) without regressing the message's status.
 
 | Current Status (Rank) | Incoming `SENT` (1) | Incoming `DELIVERED` (2) | Incoming `READ` (3) | Incoming `FAILED` (Terminal) |
 | :--- | :--- | :--- | :--- | :--- |
-| `QUEUED` (0) | `APPLIED` -> `SENT` | `APPLIED` -> `DELIVERED` | `APPLIED` -> `READ` | `APPLIED` -> `FAILED` |
-| `SENT` (1) | `IGNORED_STALE` | `APPLIED` -> `DELIVERED` | `APPLIED` -> `READ` | `APPLIED` -> `FAILED` |
-| `DELIVERED` (2) | `IGNORED_STALE` | `IGNORED_STALE` | `APPLIED` -> `READ` | `IGNORED_INVALID_TRANSITION` |
-| `READ` (3) | `IGNORED_STALE` | `IGNORED_STALE` | `IGNORED_STALE` | `IGNORED_INVALID_TRANSITION` |
-| `FAILED` (Terminal) | `IGNORED_INVALID_TRANSITION` | `IGNORED_INVALID_TRANSITION` | `IGNORED_INVALID_TRANSITION` | `IGNORED_STALE` |
+| **`QUEUED` (0)** | `APPLIED` -> `SENT` | `APPLIED` -> `DELIVERED` | `APPLIED` -> `READ` | `APPLIED` -> `FAILED` |
+| **`SENT` (1)** | `IGNORED_STALE` | `APPLIED` -> `DELIVERED` | `APPLIED` -> `READ` | `APPLIED` -> `FAILED` |
+| **`DELIVERED` (2)** | `IGNORED_STALE` | `IGNORED_STALE` | `APPLIED` -> `READ` | `IGNORED_INVALID_TRANSITION` |
+| **`READ` (3)** | `IGNORED_STALE` | `IGNORED_STALE` | `IGNORED_STALE` | `IGNORED_INVALID_TRANSITION` |
+| **`FAILED` (Terminal)** | `IGNORED_INVALID_TRANSITION` | `IGNORED_INVALID_TRANSITION` | `IGNORED_INVALID_TRANSITION` | `IGNORED_STALE` |
 
 ---
 
 ## 7. Assumptions
 
-- **Tenant Authentication (`x-tenant-id`):** For this assignment, the `x-tenant-id` header represents the authenticated tenant (in production, tenant identity would be extracted from a verified JWT claim or API key).
-- **Header vs. Body Tenant Consistency:** On `POST /api/v1/messages`, if body `tenantId` differs from the `x-tenant-id` header, the API rejects the request with `403 Forbidden`.
-- **Cross-Tenant Reads Return `404`:** Querying a message or conversation belonging to another tenant returns `404 Not Found` (not `403`) so resource existence is never leaked across tenants.
-- **Webhook Tenancy & Auth:** External providers do not send `x-tenant-id`. The tenant is derived from the `messageId` referenced by the event (unknown `messageId` returns `404` and stores nothing). The webhook endpoint supports an optional shared secret header (`x-webhook-secret` configured via environment variables).
+- **Tenant Authentication (`x-tenant-id`):** For this assignment, the `x-tenant-id` header represents the authenticated tenant (in production, tenant identity would be extracted from a verified JWT claim or API key alongside PostgreSQL Row-Level Security).
+- **Header vs. Body Tenant Consistency:** On `POST /api/v1/messages`, if body `tenantId` differs from `x-tenant-id`, the API rejects the request with `403 Forbidden` (`TENANT_MISMATCH`).
+- **Cross-Tenant Reads Return `404`:** Querying a message or conversation belonging to another tenant returns `404 Not Found` (never `403`) so resource existence is never leaked across tenants.
+- **Webhook Tenancy & Auth:** External providers do not send `x-tenant-id`. Tenant identity is derived from the referenced `messageId` (unknown `messageId` returns `404` and stores nothing). The webhook endpoint supports an optional constant-time shared secret check via `x-webhook-secret` (`WEBHOOK_SECRET` env var; empty disables the check).
 
 ---
 
 ## 8. Trade-offs & Limitations
 
-- **Eventual Consistency (`202 Accepted`):** `POST /api/v1/webhooks/provider` commits the event to `webhook_events` (`PENDING`) and returns `202` before the worker updates `messages`. A `GET /api/v1/messages/:id` immediately after `202` may briefly show the previous status until the worker commits.
-- **Single-Region PostgreSQL:** Simplifies ACID transactions (`SELECT ... FOR UPDATE`) and uniqueness constraints, but high-volume production scale would require partitioning by `messageId` / `tenantId`, a partitioned broker (Kafka/SQS), and CDC outbox publishing.
-- **Redis Outage Behavior:** If Redis is temporarily unavailable, webhook events remain safely persisted in `webhook_events` (`PENDING`) and are picked up by the repeatable sweeper once Redis recovers. The token-bucket rate limiter falls back to an in-memory store (per-process rather than globally shared).
+- **Eventual Consistency (`202 Accepted`):** `POST /api/v1/webhooks/provider` commits the event to `webhook_events` (`PENDING`) and returns `202` before the BullMQ worker updates `messages`. A `GET /api/v1/messages/:id` immediately after `202` may briefly reflect the previous status until the worker transaction commits.
+- **Single-Region PostgreSQL:** Simplifies ACID transactions (`SELECT ... FOR UPDATE`) and global `event_id` uniqueness, whereas multi-region/high-throughput production workloads would partition by `messageId`/`tenantId`, stream via a partitioned broker (Kafka/SQS), and publish via CDC outbox (see [docs/DESIGN.md](./docs/DESIGN.md#6-production--scale-considerations)).
+- **Redis Outage Behavior:** If Redis is temporarily unreachable, the producer fails fast (`enableOfflineQueue: false`, `1000ms` timeout), webhook events remain committed in `webhook_events` (`PENDING`), and the repeatable sweeper (`webhook:sweep-pending`) re-enqueues them once Redis recovers. The token-bucket rate limiter automatically falls back to an in-memory per-process bucket.
 
 ---
 
 ## 9. Observability
 
-- **Structured Logging (Pino):** Every request and log line carries `X-Request-Id` (`req.id`), returned in response headers.
-- **PII & Secret Redaction:** Message `body`/`text` and secrets (`authorization`, `cookie`, `x-webhook-secret`) are never logged, and phone numbers are masked (e.g., `+91*****3210`).
-- **Metrics (`GET /metrics`, Phase 4):** Exposes Prometheus counters/histograms for webhook events received, applied, stale, duplicate, failed, BullMQ queue depth, and processing latency.
+- **Structured Logging (Pino):** Every request and log entry includes `X-Request-Id` (`req.id`), echoed in HTTP response headers.
+- **PII & Secret Redaction:** Pino redacts `authorization`, `cookie`, `x-webhook-secret`, message `text`/`body`, and phone fields (`to`, `toNumber`, `to_number`), and `maskPhoneNumber` (`src/shared/utils/mask.ts`) formats numbers like `+91******3210` when logged explicitly.
+- **Prometheus Metrics (`GET /metrics` on API `:4000` and Worker `:9091`):**
+  - `webhook_events_received_total{outcome}` (`accepted`, `duplicate`, `conflict`, `unknown_message`, `invalid_secret`)
+  - `webhook_events_processed_total{result}` (`APPLIED`, `IGNORED_STALE`, `IGNORED_INVALID_TRANSITION`)
+  - `webhook_events_failed_total{dead}` (`true`, `false`)
+  - `webhook_queue_depth{state}` (`waiting`, `active`, `delayed`, `failed`, `dlq`)
+  - `webhook_processing_duration_seconds{result}` (Histogram)
+  - `http_request_duration_seconds{method,route,status_code}` (Histogram)
+  - Default Node.js process metrics via `collectDefaultMetrics`.
 
 ---
 
 ## 10. Project Structure & Troubleshooting
 
-### Current Project Structure
+### Project Structure
 
 ```text
 .
-├── .github/workflows/ci.yml       # CI pipeline (typecheck, lint, build, test)
+├── .github/workflows/ci.yml             # CI pipeline (typecheck, lint, build, test, compose smoke)
+├── docs/DESIGN.md                       # Architecture & production design document
 ├── src/
-│   ├── @types/express.d.ts        # Express Request augmentation (id, tenantId)
-│   ├── config/                    # Zod env, PostgreSQL/Knex, Redis, Logger, CORS
-│   ├── constants/http-status.ts   # HTTP status constants
+│   ├── @types/express.d.ts              # Express Request augmentation (id, tenantId)
+│   ├── config/                          # env, database (Knex), redis, logger, cors
+│   ├── constants/http-status.ts         # HTTP status constants
 │   ├── database/
-│   │   ├── migrations/            # Knex migrations (messages, webhook_events)
-│   │   └── migrate.ts             # Programmatic & CLI migration runner
-│   ├── docs/stoplight.ts          # OpenAPI YAML & Stoplight Elements UI handlers
-│   ├── errors/                    # AppError hierarchy
-│   ├── middlewares/               # tenant, request-id, request-logger, validate, rate-limiter, error
-│   ├── modules/health/            # /health, /healthz, /livez, /readyz
-│   ├── routes/                    # /api/v1 router
+│   │   ├── migrations/                  # 202612190001_create_messages, 202612190002_create_webhook_events
+│   │   └── migrate.ts                   # CLI & programmatic migration runner
+│   ├── docs/stoplight.ts                # OpenAPI YAML & Stoplight Elements UI handlers
+│   ├── errors/                          # AppError hierarchy
+│   ├── middlewares/                     # tenant, request-id, request-logger, validate, rate-limiter, error
+│   ├── modules/
+│   │   ├── health/                      # /health, /healthz, /livez, /readyz
+│   │   ├── messages/                    # route, controller, service, repository, schema
+│   │   ├── metrics/                     # Prometheus /metrics endpoint & registry
+│   │   └── webhooks/                    # route, controller, service, repository, schema, transitions.ts
+│   ├── routes/                          # index.ts, v1.routes.ts
 │   ├── shared/
-│   │   ├── jobs/                  # BullMQ JobDispatcher, JobRegistry, JobWorker, types
-│   │   └── utils/                 # api-response, async-handler, date.util
-│   ├── app.ts                     # Express middleware stack
-│   ├── server.ts                  # HTTP server & graceful shutdown
-│   └── worker.ts                  # Standalone BullMQ worker & graceful shutdown
+│   │   ├── jobs/                        # dispatcher, registry, worker, sweeper, handlers/webhook-event.handler.ts
+│   │   ├── rate-limit/                  # token-bucket.ts, redis-lua.ts, memory-store.ts
+│   │   └── utils/                       # api-response, async-handler, cursor, date.util, hash, mask, ulid
+│   ├── app.ts                           # Express middleware stack
+│   ├── server.ts                        # HTTP server & graceful shutdown
+│   └── worker.ts                        # Standalone BullMQ worker & metrics HTTP server (:9091)
 ├── tests/
-│   ├── integration/               # error.test.ts, health.test.ts
-│   └── unit/                      # date.util.test.ts, job-dispatcher.test.ts, tenant.middleware.test.ts
-├── Dockerfile                     # Multi-stage Node 22 Alpine build
-├── docker-compose.yml             # Postgres 16, Redis 7.2, API, and Worker stack
-├── openapi.yaml                   # OpenAPI 3.0 specification (updated in Phase 6)
+│   ├── helpers/testcontainers.ts        # Postgres 16 & Redis 7.2 Testcontainers harness
+│   ├── integration/                     # API, persistence, concurrency, rate-limit, metrics, log-safety tests
+│   └── unit/                            # transitions, cursor, token-bucket, mask, hash, sweeper, service tests
+├── Dockerfile                           # Multi-stage Node 22 Alpine build
+├── docker-compose.yml                   # migrate, api, worker, postgres, redis
+├── openapi.yaml                         # OpenAPI 3.0.0 specification
+├── postman_collection.json              # Postman Collection v2.1.0
 ├── package.json
 ├── tsconfig.json
 └── vitest.config.ts
 ```
 
 ### Troubleshooting
-- **Database health check returns `503`:** Ensure PostgreSQL is running (`docker compose up -d postgres`), check `DATABASE_URL` or `POSTGRES_*` env vars, and verify `npm run migrate` has been applied.
-- **Redis disabled in local dev:** Set `REDIS_ENABLED=false` in `.env` to run the job dispatcher in async in-memory fallback mode without a local Redis server.
+
+- **Database health check returns `503`:** Ensure PostgreSQL is running (`docker compose up -d postgres`), verify `DATABASE_URL` or `POSTGRES_*` env vars, and confirm `npm run migrate` has run.
+- **Redis disabled in local dev:** Set `REDIS_ENABLED=false` in `.env` to run the job dispatcher and rate limiter in async in-memory fallback mode without a local Redis server.
+- **macOS Docker credential helper `PATH` error in Testcontainers (`docker-credential-desktop` not found):** On macOS with Docker Desktop, Testcontainers spawns Docker CLI helpers that may fail if `/Applications/Docker.app/Contents/Resources/bin` is missing from `PATH`. Run tests with:
+  ```bash
+  PATH="/Applications/Docker.app/Contents/Resources/bin:$PATH" npm test
+  ```
 - **TypeScript / Test checks fail before install:** Run `npm install` first so `node_modules` (TypeScript, ESLint, Vitest) is present.
 
 ---

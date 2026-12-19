@@ -2,63 +2,1179 @@ openapi: 3.0.0
 info:
   title: Multi-Tenant Messaging Webhook API
   version: 1.0.0
-  description: Multi-tenant messaging REST API and durable provider webhook pipeline backed by PostgreSQL 16, Redis, and BullMQ.
+  description: >-
+    Multi-tenant messaging REST API and durable provider webhook pipeline backed by
+    PostgreSQL 16, Redis, and BullMQ. Implements strict 3-tier layering, keyset cursor
+    pagination, atomic inbox deduplication, rank-based status transitions, and token-bucket
+    rate limiting.
 servers:
   - url: http://localhost:4000
     description: Local Development Server
 tags:
+  - name: Messages
+    description: Tenant-scoped message creation, lookup, and conversation history endpoints
+  - name: Webhooks
+    description: Provider delivery-status webhook ingestion endpoint
   - name: Health
-    description: Service health and readiness endpoints
+    description: Service health, liveness, and readiness probes
   - name: Metrics
     description: Prometheus observability metrics endpoint
+
 paths:
+  /api/v1/messages:
+    post:
+      summary: Create and queue an outbound message
+      description: >-
+        Validates tenant header consistency, generates a monotonic ULID message ID,
+        persists the message in PostgreSQL with status `QUEUED`, and returns `201 Created`.
+      tags:
+        - Messages
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMessageRequest'
+            example:
+              tenantId: tenant-a
+              conversationId: conv-100
+              to: '+919876543210'
+              text: Your Order has shipped
+      responses:
+        '201':
+          description: Message queued successfully
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageCreatedEnvelope'
+              example:
+                success: true
+                statusCode: 201
+                message: Message queued successfully
+                data:
+                  id: 01JG8X9W2K7M4N6P8Q0R2S4T6V
+                  tenantId: tenant-a
+                  conversationId: conv-100
+                  to: '+919876543210'
+                  text: Your Order has shipped
+                  status: QUEUED
+                  createdAt: '2026-10-16T08:20:00.000Z'
+                  sentAt: null
+                  deliveredAt: null
+                  readAt: null
+                  failedAt: null
+                  updatedAt: '2026-10-16T08:20:00.000Z'
+                  version: 1
+                timestamp: '2026-10-16T08:20:00.012Z'
+        '400':
+          $ref: '#/components/responses/BadRequestMessages'
+        '403':
+          $ref: '#/components/responses/TenantMismatchForbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/messages/{messageId}:
+    get:
+      summary: Get a message by ID
+      description: >-
+        Retrieves a single message and its lifecycle timestamps for the authenticated tenant.
+        Returns `404` if the message does not exist or belongs to a different tenant (non-leakage policy).
+      tags:
+        - Messages
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/MessageIdPath'
+      responses:
+        '200':
+          description: Message retrieved successfully
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageSuccessEnvelope'
+              example:
+                success: true
+                statusCode: 200
+                message: Message retrieved successfully
+                data:
+                  id: 01JG8X9W2K7M4N6P8Q0R2S4T6V
+                  tenantId: tenant-a
+                  conversationId: conv-100
+                  to: '+919876543210'
+                  text: Your Order has shipped
+                  status: DELIVERED
+                  createdAt: '2026-10-16T08:20:00.000Z'
+                  sentAt: '2026-10-16T08:25:00.000Z'
+                  deliveredAt: '2026-10-16T08:30:00.000Z'
+                  readAt: null
+                  failedAt: null
+                  updatedAt: '2026-10-16T08:30:00.015Z'
+                  version: 3
+                timestamp: '2026-10-16T08:30:05.000Z'
+        '400':
+          $ref: '#/components/responses/BadRequestTenantOrValidation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/conversations/{conversationId}/messages:
+    get:
+      summary: List conversation messages with keyset cursor pagination
+      description: >-
+        Returns messages in chronological ascending order `(created_at, id)` for the authenticated tenant
+        and conversation. Returns `404` when an un-cursored initial lookup finds no messages, avoiding
+        cross-tenant conversation existence leakage.
+      tags:
+        - Messages
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/ConversationIdPath'
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of messages to return (1-100, default 20)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque base64url keyset pagination cursor returned by `meta.nextCursor`
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '200':
+          description: Conversation messages retrieved successfully
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationMessagesEnvelope'
+              example:
+                success: true
+                statusCode: 200
+                message: Conversation messages retrieved successfully
+                data:
+                  - id: 01JG8X9W2K7M4N6P8Q0R2S4T6V
+                    tenantId: tenant-a
+                    conversationId: conv-100
+                    to: '+919876543210'
+                    text: Your Order has shipped
+                    status: DELIVERED
+                    createdAt: '2026-10-16T08:20:00.000Z'
+                    sentAt: '2026-10-16T08:25:00.000Z'
+                    deliveredAt: '2026-10-16T08:30:00.000Z'
+                    readAt: null
+                    failedAt: null
+                    updatedAt: '2026-10-16T08:30:00.015Z'
+                    version: 3
+                meta:
+                  nextCursor: eyJjcmVhdGVkQXQiOiIyMDI2LTEwLTE2VDA4OjIwOjAwLjAwMFoiLCJpZCI6IjAxSkc4WDlXMks3TTRONlA4UTBSMlM0VDZWIn0
+                  hasMore: true
+                timestamp: '2026-10-16T08:30:10.000Z'
+        '400':
+          $ref: '#/components/responses/BadRequestConversation'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/webhooks/provider:
+    post:
+      summary: Ingest provider delivery-status webhook event
+      description: >-
+        Persists a provider status callback into the `webhook_events` inbox table using
+        `INSERT ... ON CONFLICT (event_id) DO NOTHING`, verifies canonical SHA-256 payload hash
+        consistency, and dispatches a BullMQ worker job for transactional rank-based processing.
+        Tenant identity is derived from the referenced `messageId` (no `x-tenant-id` header required).
+      tags:
+        - Webhooks
+      parameters:
+        - $ref: '#/components/parameters/WebhookSecretHeader'
+        - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProviderWebhookRequest'
+            example:
+              eventId: evt-001
+              messageId: 01JG8X9W2K7M4N6P8Q0R2S4T6V
+              status: DELIVERED
+              occurredAt: '2026-10-16T08:30:00.000Z'
+      responses:
+        '200':
+          description: Duplicate webhook event acknowledged (matching `eventId` and canonical payload hash)
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookIngestEnvelope'
+              example:
+                success: true
+                statusCode: 200
+                message: Duplicate webhook event acknowledged
+                data:
+                  eventId: evt-001
+                  messageId: 01JG8X9W2K7M4N6P8Q0R2S4T6V
+                  status: DELIVERED
+                  state: PROCESSED
+                  result: APPLIED
+                  duplicate: true
+                timestamp: '2026-10-16T08:30:02.000Z'
+        '202':
+          description: Webhook event committed to inbox and accepted for asynchronous processing
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookIngestEnvelope'
+              example:
+                success: true
+                statusCode: 202
+                message: Webhook event accepted for processing
+                data:
+                  eventId: evt-001
+                  messageId: 01JG8X9W2K7M4N6P8Q0R2S4T6V
+                  status: DELIVERED
+                  state: PENDING
+                  duplicate: false
+                timestamp: '2026-10-16T08:30:00.120Z'
+        '400':
+          $ref: '#/components/responses/BadRequestValidation'
+        '403':
+          $ref: '#/components/responses/InvalidWebhookSecret'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/WebhookPayloadConflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /health:
     get:
       summary: Service health check
+      description: Checks PostgreSQL and Redis connectivity and reports process memory and uptime.
       tags:
         - Health
       responses:
         '200':
-          description: Service and database are healthy
+          $ref: '#/components/responses/HealthOk'
         '503':
-          description: Service or database is unavailable
+          $ref: '#/components/responses/HealthUnavailable'
+
   /healthz:
     get:
       summary: System health check alias
+      description: Alias for `/health`.
       tags:
         - Health
       responses:
         '200':
-          description: Service and database are healthy
+          $ref: '#/components/responses/HealthOk'
         '503':
-          description: Service or database is unavailable
+          $ref: '#/components/responses/HealthUnavailable'
+
   /livez:
     get:
       summary: Liveness probe
+      description: Confirms the Node.js HTTP process is alive.
       tags:
         - Health
       responses:
         '200':
           description: Application process is alive
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LivenessEnvelope'
+              example:
+                success: true
+                statusCode: 200
+                message: Application process is alive
+                data:
+                  status: alive
+                timestamp: '2026-10-16T08:30:00.000Z'
+
   /readyz:
     get:
       summary: Readiness probe
+      description: >-
+        Returns `200` when the database is up (or `503` with `errorCode: NOT_READY` when unhealthy).
       tags:
         - Health
       responses:
         '200':
-          description: Application is ready for traffic
+          $ref: '#/components/responses/HealthOk'
         '503':
-          description: Application is not ready
+          description: System is not ready to receive traffic
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                success: false
+                statusCode: 503
+                message: System is not ready to receive traffic
+                errorCode: NOT_READY
+                errors:
+                  status: unhealthy
+                  uptime: 120
+                  timestamp: '2026-10-16T08:30:00.000Z'
+                  version: 1.0.0
+                  services:
+                    database: down
+                    redis: up
+                  system:
+                    memoryUsageMB: 64.2
+                    nodeVersion: v22.14.0
+                timestamp: '2026-10-16T08:30:00.000Z'
+
   /metrics:
     get:
       summary: Prometheus metrics scrape endpoint
+      description: >-
+        Exposes `prom-client` metrics including `webhook_events_received_total`,
+        `webhook_events_processed_total`, `webhook_events_failed_total`, `webhook_queue_depth`,
+        `webhook_processing_duration_seconds`, `http_request_duration_seconds`, and default
+        Node.js process metrics.
       tags:
         - Metrics
       responses:
         '200':
           description: Prometheus text exposition format metrics
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
           content:
-            text/plain:
+            text/plain; version=0.0.4; charset=utf-8:
               schema:
                 type: string
+              example: |
+                # HELP webhook_events_received_total Total number of provider webhook events received by outcome
+                # TYPE webhook_events_received_total counter
+                webhook_events_received_total{outcome="accepted"} 1
+
+                # HELP webhook_queue_depth Current number of webhook jobs by queue state
+                # TYPE webhook_queue_depth gauge
+                webhook_queue_depth{state="waiting"} 0
+                webhook_queue_depth{state="active"} 0
+                webhook_queue_depth{state="delayed"} 0
+                webhook_queue_depth{state="failed"} 0
+                webhook_queue_depth{state="dlq"} 0
+
+components:
+  parameters:
+    TenantIdHeader:
+      name: x-tenant-id
+      in: header
+      required: true
+      description: Authenticated tenant identifier (`^[a-zA-Z0-9._-]{1,128}$`)
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: '^[a-zA-Z0-9._-]+$'
+      example: tenant-a
+
+    WebhookSecretHeader:
+      name: x-webhook-secret
+      in: header
+      required: false
+      description: Optional shared webhook secret validated against `WEBHOOK_SECRET` when configured
+      schema:
+        type: string
+
+    RequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Optional caller correlation ID (`^[a-zA-Z0-9._-]{1,128}$`); generated if omitted
+      schema:
+        type: string
+        pattern: '^[a-zA-Z0-9._-]{1,128}$'
+
+    MessageIdPath:
+      name: messageId
+      in: path
+      required: true
+      description: 26-character Crockford Base32 ULID message identifier
+      schema:
+        type: string
+        pattern: '^[0-9A-HJKMNP-TV-Z]{26}$'
+      example: 01JG8X9W2K7M4N6P8Q0R2S4T6V
+
+    ConversationIdPath:
+      name: conversationId
+      in: path
+      required: true
+      description: Conversation identifier (1-128 characters)
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+      example: conv-100
+
+  headers:
+    XRequestId:
+      description: Correlation ID for request tracing across HTTP responses and Pino logs
+      schema:
+        type: string
+    XRateLimitLimit:
+      description: Token-bucket maximum burst capacity
+      schema:
+        type: string
+        example: '60'
+    XRateLimitRemaining:
+      description: Remaining integer tokens in the bucket after the current request
+      schema:
+        type: string
+        example: '59'
+    RetryAfter:
+      description: Seconds until at least one token is available when rate-limited (`429`)
+      schema:
+        type: string
+        example: '1'
+
+  schemas:
+    MessageStatus:
+      type: string
+      enum:
+        - QUEUED
+        - SENT
+        - DELIVERED
+        - READ
+        - FAILED
+
+    WebhookEventStatus:
+      type: string
+      enum:
+        - SENT
+        - DELIVERED
+        - READ
+        - FAILED
+
+    WebhookEventState:
+      type: string
+      enum:
+        - PENDING
+        - PROCESSING
+        - PROCESSED
+        - DEAD
+
+    WebhookTransitionResult:
+      type: string
+      nullable: true
+      enum:
+        - APPLIED
+        - IGNORED_STALE
+        - IGNORED_INVALID_TRANSITION
+        - null
+
+    CreateMessageRequest:
+      type: object
+      required:
+        - tenantId
+        - conversationId
+        - to
+        - text
+      properties:
+        tenantId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[a-zA-Z0-9._-]+$'
+          example: tenant-a
+        conversationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: conv-100
+        to:
+          type: string
+          pattern: '^\+[1-9]\d{6,14}$'
+          description: Recipient phone number in E.164 format
+          example: '+919876543210'
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          example: Your Order has shipped
+
+    ProviderWebhookRequest:
+      type: object
+      required:
+        - eventId
+        - messageId
+        - status
+        - occurredAt
+      properties:
+        eventId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[a-zA-Z0-9._:-]+$'
+          example: evt-001
+        messageId:
+          type: string
+          pattern: '^[0-9A-HJKMNP-TV-Z]{26}$'
+          example: 01JG8X9W2K7M4N6P8Q0R2S4T6V
+        status:
+          $ref: '#/components/schemas/WebhookEventStatus'
+        occurredAt:
+          type: string
+          format: date-time
+          description: ISO-8601 datetime with timezone offset (e.g., `Z` or `+00:00`)
+          example: '2026-10-16T08:30:00.000Z'
+
+    MessageDto:
+      type: object
+      required:
+        - id
+        - tenantId
+        - conversationId
+        - to
+        - text
+        - status
+        - createdAt
+        - sentAt
+        - deliveredAt
+        - readAt
+        - failedAt
+        - updatedAt
+        - version
+      properties:
+        id:
+          type: string
+          pattern: '^[0-9A-HJKMNP-TV-Z]{26}$'
+        tenantId:
+          type: string
+        conversationId:
+          type: string
+        to:
+          type: string
+        text:
+          type: string
+        status:
+          $ref: '#/components/schemas/MessageStatus'
+        createdAt:
+          type: string
+          format: date-time
+        sentAt:
+          type: string
+          format: date-time
+          nullable: true
+        deliveredAt:
+          type: string
+          format: date-time
+          nullable: true
+        readAt:
+          type: string
+          format: date-time
+          nullable: true
+        failedAt:
+          type: string
+          format: date-time
+          nullable: true
+        updatedAt:
+          type: string
+          format: date-time
+        version:
+          type: integer
+          minimum: 1
+
+    PageInfo:
+      type: object
+      required:
+        - nextCursor
+        - hasMore
+      properties:
+        nextCursor:
+          type: string
+          nullable: true
+        hasMore:
+          type: boolean
+
+    WebhookIngestData:
+      type: object
+      required:
+        - eventId
+        - messageId
+        - status
+        - state
+        - duplicate
+      properties:
+        eventId:
+          type: string
+        messageId:
+          type: string
+          pattern: '^[0-9A-HJKMNP-TV-Z]{26}$'
+        status:
+          $ref: '#/components/schemas/WebhookEventStatus'
+        state:
+          $ref: '#/components/schemas/WebhookEventState'
+        result:
+          $ref: '#/components/schemas/WebhookTransitionResult'
+        duplicate:
+          type: boolean
+
+    HealthData:
+      type: object
+      required:
+        - status
+        - uptime
+        - timestamp
+        - version
+        - services
+        - system
+      properties:
+        status:
+          type: string
+          enum:
+            - healthy
+            - degraded
+            - unhealthy
+        uptime:
+          type: integer
+        timestamp:
+          type: string
+          format: date-time
+        version:
+          type: string
+        services:
+          type: object
+          required:
+            - database
+            - redis
+          properties:
+            database:
+              type: string
+              enum: [up, down]
+            redis:
+              type: string
+              enum: [up, down, disabled]
+        system:
+          type: object
+          required:
+            - memoryUsageMB
+            - nodeVersion
+          properties:
+            memoryUsageMB:
+              type: number
+            nodeVersion:
+              type: string
+
+    MessageCreatedEnvelope:
+      type: object
+      required: [success, statusCode, message, data, timestamp]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        statusCode:
+          type: integer
+          enum: [201]
+        message:
+          type: string
+        data:
+          $ref: '#/components/schemas/MessageDto'
+        timestamp:
+          type: string
+          format: date-time
+
+    MessageSuccessEnvelope:
+      type: object
+      required: [success, statusCode, message, data, timestamp]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        statusCode:
+          type: integer
+          enum: [200]
+        message:
+          type: string
+        data:
+          $ref: '#/components/schemas/MessageDto'
+        timestamp:
+          type: string
+          format: date-time
+
+    ConversationMessagesEnvelope:
+      type: object
+      required: [success, statusCode, message, data, meta, timestamp]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        statusCode:
+          type: integer
+          enum: [200]
+        message:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/MessageDto'
+        meta:
+          $ref: '#/components/schemas/PageInfo'
+        timestamp:
+          type: string
+          format: date-time
+
+    WebhookIngestEnvelope:
+      type: object
+      required: [success, statusCode, message, data, timestamp]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        statusCode:
+          type: integer
+          enum: [200, 202]
+        message:
+          type: string
+        data:
+          $ref: '#/components/schemas/WebhookIngestData'
+        timestamp:
+          type: string
+          format: date-time
+
+    HealthEnvelope:
+      type: object
+      required: [success, statusCode, message, data, timestamp]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        statusCode:
+          type: integer
+          enum: [200, 503]
+        message:
+          type: string
+        data:
+          $ref: '#/components/schemas/HealthData'
+        timestamp:
+          type: string
+          format: date-time
+
+    LivenessEnvelope:
+      type: object
+      required: [success, statusCode, message, data, timestamp]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+        statusCode:
+          type: integer
+          enum: [200]
+        message:
+          type: string
+        data:
+          type: object
+          properties:
+            status:
+              type: string
+              enum: [alive]
+        timestamp:
+          type: string
+          format: date-time
+
+    ValidationIssue:
+      type: object
+      properties:
+        field:
+          type: string
+        message:
+          type: string
+        code:
+          type: string
+
+    ErrorEnvelope:
+      type: object
+      required: [success, statusCode, message, errorCode, timestamp]
+      properties:
+        success:
+          type: boolean
+          enum: [false]
+        statusCode:
+          type: integer
+        message:
+          type: string
+        errorCode:
+          type: string
+          enum:
+            - MISSING_TENANT_ID
+            - INVALID_TENANT_ID
+            - TENANT_MISMATCH
+            - VALIDATION_ERROR
+            - MALFORMED_JSON
+            - INVALID_CURSOR
+            - NOT_FOUND
+            - WEBHOOK_PAYLOAD_CONFLICT
+            - INVALID_WEBHOOK_SECRET
+            - PAYLOAD_TOO_LARGE
+            - RATE_LIMIT_EXCEEDED
+            - NOT_READY
+            - INTERNAL_SERVER_ERROR
+        errors:
+          description: Optional validation issues array or contextual error details
+          oneOf:
+            - type: array
+              items:
+                $ref: '#/components/schemas/ValidationIssue'
+            - type: object
+        stack:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+
+  responses:
+    BadRequestMessages:
+      description: Missing/invalid `x-tenant-id` header, malformed JSON, or Zod body validation error
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            missingTenantId:
+              summary: Missing x-tenant-id header
+              value:
+                success: false
+                statusCode: 400
+                message: Missing required x-tenant-id header
+                errorCode: MISSING_TENANT_ID
+                timestamp: '2026-10-16T08:20:00.000Z'
+            invalidTenantId:
+              summary: Invalid x-tenant-id header
+              value:
+                success: false
+                statusCode: 400
+                message: Invalid x-tenant-id format. Must be 1-128 characters using letters, numbers, ".", "_", or "-"
+                errorCode: INVALID_TENANT_ID
+                timestamp: '2026-10-16T08:20:00.000Z'
+            validationError:
+              summary: Zod body validation failed
+              value:
+                success: false
+                statusCode: 400
+                message: Request validation failed
+                errorCode: VALIDATION_ERROR
+                errors:
+                  - field: to
+                    message: to must be a valid E.164 phone number (e.g. +919876543210)
+                    code: invalid_string
+                timestamp: '2026-10-16T08:20:00.000Z'
+
+    BadRequestTenantOrValidation:
+      description: Missing/invalid `x-tenant-id` header or invalid `messageId` ULID
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            missingTenantId:
+              value:
+                success: false
+                statusCode: 400
+                message: Missing required x-tenant-id header
+                errorCode: MISSING_TENANT_ID
+                timestamp: '2026-10-16T08:20:00.000Z'
+            invalidMessageId:
+              value:
+                success: false
+                statusCode: 400
+                message: Request validation failed
+                errorCode: VALIDATION_ERROR
+                errors:
+                  - field: messageId
+                    message: Invalid messageId format
+                    code: invalid_string
+                timestamp: '2026-10-16T08:20:00.000Z'
+
+    BadRequestConversation:
+      description: Missing/invalid `x-tenant-id`, invalid `limit`/`cursor` query parameters, or malformed cursor token
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            invalidCursor:
+              summary: Malformed pagination cursor
+              value:
+                success: false
+                statusCode: 400
+                message: Malformed pagination cursor
+                errorCode: INVALID_CURSOR
+                timestamp: '2026-10-16T08:20:00.000Z'
+            validationError:
+              summary: Invalid limit parameter
+              value:
+                success: false
+                statusCode: 400
+                message: Request validation failed
+                errorCode: VALIDATION_ERROR
+                errors:
+                  - field: limit
+                    message: Number must be less than or equal to 100
+                    code: too_big
+                timestamp: '2026-10-16T08:20:00.000Z'
+
+    BadRequestValidation:
+      description: Invalid webhook JSON or Zod schema validation failure
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            success: false
+            statusCode: 400
+            message: Request validation failed
+            errorCode: VALIDATION_ERROR
+            errors:
+              - field: occurredAt
+                message: occurredAt must be a valid ISO-8601 datetime
+                code: invalid_string
+            timestamp: '2026-10-16T08:30:00.000Z'
+
+    TenantMismatchForbidden:
+      description: Request body `tenantId` does not match `x-tenant-id` header
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            success: false
+            statusCode: 403
+            message: Body tenantId does not match authenticated x-tenant-id header
+            errorCode: TENANT_MISMATCH
+            timestamp: '2026-10-16T08:20:00.000Z'
+
+    InvalidWebhookSecret:
+      description: Missing or mismatched `x-webhook-secret` header when `WEBHOOK_SECRET` is configured
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            success: false
+            statusCode: 403
+            message: Invalid webhook secret
+            errorCode: INVALID_WEBHOOK_SECRET
+            timestamp: '2026-10-16T08:30:00.000Z'
+
+    NotFound:
+      description: Resource was not found (or belongs to another tenant)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            success: false
+            statusCode: 404
+            message: Message '01JG8X9W2K7M4N6P8Q0R2S4T6V' was not found
+            errorCode: NOT_FOUND
+            timestamp: '2026-10-16T08:30:00.000Z'
+
+    WebhookPayloadConflict:
+      description: Duplicate `eventId` received with a different canonical payload hash
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            success: false
+            statusCode: 409
+            message: Event 'evt-001' already exists with a different payload
+            errorCode: WEBHOOK_PAYLOAD_CONFLICT
+            timestamp: '2026-10-16T08:30:05.000Z'
+
+    PayloadTooLarge:
+      description: Request body exceeded `BODY_LIMIT` (default `1mb`)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            success: false
+            statusCode: 413
+            message: Request payload exceeds maximum allowed size
+            errorCode: PAYLOAD_TOO_LARGE
+            timestamp: '2026-10-16T08:30:00.000Z'
+
+    RateLimitExceeded:
+      description: Token-bucket rate limit exceeded for tenant or source IP
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/XRateLimitLimit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/XRateLimitRemaining'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            success: false
+            statusCode: 429
+            message: Too many requests for this tenant, please try again later.
+            errorCode: RATE_LIMIT_EXCEEDED
+            timestamp: '2026-10-16T08:30:00.000Z'
+
+    HealthOk:
+      description: Service and database are healthy (or degraded if Redis is down while DB is up)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/HealthEnvelope'
+          example:
+            success: true
+            statusCode: 200
+            message: System is healthy
+            data:
+              status: healthy
+              uptime: 120
+              timestamp: '2026-10-16T08:30:00.000Z'
+              version: 1.0.0
+              services:
+                database: up
+                redis: up
+              system:
+                memoryUsageMB: 68.5
+                nodeVersion: v22.14.0
+            timestamp: '2026-10-16T08:30:00.000Z'
+
+    HealthUnavailable:
+      description: Database is unreachable (`status` is `unhealthy`)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/HealthEnvelope'
+          example:
+            success: true
+            statusCode: 503
+            message: System is unhealthy
+            data:
+              status: unhealthy
+              uptime: 120
+              timestamp: '2026-10-16T08:30:00.000Z'
+              version: 1.0.0
+              services:
+                database: down
+                redis: up
+              system:
+                memoryUsageMB: 68.5
+                nodeVersion: v22.14.0
+            timestamp: '2026-10-16T08:30:00.000Z'
+
+    InternalServerError:
+      description: Unhandled server exception
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/XRequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            success: false
+            statusCode: 500
+            message: An unexpected server error occurred
+            errorCode: INTERNAL_SERVER_ERROR
+            timestamp: '2026-10-16T08:30:00.000Z'
