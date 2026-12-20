@@ -1,5 +1,6 @@
 import { RedisManager } from '#config/redis.config.js';
 import { logger } from '#config/logger.config.js';
+import { DateUtil } from '#shared/utils/date.util.js';
 import { MemoryTokenBucketStore } from './memory-store.js';
 import { consumeRedisTokenBucket, type TokenBucketResult } from './redis-lua.js';
 
@@ -27,7 +28,7 @@ export class TokenBucketLimiter {
 
     this.capacity = Math.floor(options.capacity);
     this.refillPerSec = options.refillPerSec;
-    this.nowFn = options.nowFn ?? (() => Date.now());
+    this.nowFn = options.nowFn ?? (() => DateUtil.toTimestamp());
     this.keyPrefix = options.keyPrefix ?? 'ratelimit:';
     this.memoryStore = new MemoryTokenBucketStore(this.nowFn);
   }

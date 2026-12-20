@@ -81,7 +81,7 @@ npm install
 cp .env.example .env
 ```
 
-### Docker Compose (Recommended Full Stack)
+### Docker Compose (Recommended)
 
 ```bash
 # Start Postgres, Redis, run migrations automatically, and boot API + Worker containers

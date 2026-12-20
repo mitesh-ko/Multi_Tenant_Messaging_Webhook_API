@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { DateUtil } from '#shared/utils/date.util.js';
 
 export interface CanonicalWebhookPayload {
   eventId: string;
@@ -16,7 +17,7 @@ export const computeWebhookPayloadHash = (payload: CanonicalWebhookPayload): str
     eventId: payload.eventId,
     messageId: payload.messageId,
     status: payload.status,
-    occurredAt: new Date(payload.occurredAt).toISOString(),
+    occurredAt: DateUtil.toUTCISOString(payload.occurredAt),
   });
 
   return createHash('sha256').update(canonical, 'utf8').digest('hex');

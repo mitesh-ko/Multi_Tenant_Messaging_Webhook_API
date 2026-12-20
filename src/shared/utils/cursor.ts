@@ -1,4 +1,5 @@
 import { BadRequestError } from '#errors/index.js';
+import { DateUtil } from '#shared/utils/date.util.js';
 import { isValidUlid } from '#shared/utils/ulid.js';
 
 export interface CursorPayload {
@@ -12,13 +13,13 @@ const BASE64URL_REGEX = /^[A-Za-z0-9_-]+={0,2}$/;
  * Encodes a `(createdAt, id)` keyset position into an opaque base64url cursor.
  */
 export const encodeCursor = (payload: CursorPayload): string => {
-  const parsedMs = Date.parse(payload.createdAt);
+  const parsedMs = DateUtil.toTimestamp(payload.createdAt);
   if (Number.isNaN(parsedMs) || !isValidUlid(payload.id)) {
     throw new BadRequestError('Invalid cursor payload', 'INVALID_CURSOR');
   }
 
   const normalized: CursorPayload = {
-    createdAt: new Date(parsedMs).toISOString(),
+    createdAt: DateUtil.toUTCISOString(parsedMs),
     id: payload.id,
   };
 
@@ -53,13 +54,13 @@ export const decodeCursor = (cursor: string): CursorPayload => {
       throw new BadRequestError('Malformed pagination cursor', 'INVALID_CURSOR');
     }
 
-    const parsedMs = Date.parse(createdAt);
+    const parsedMs = DateUtil.toTimestamp(createdAt);
     if (Number.isNaN(parsedMs) || !isValidUlid(id)) {
       throw new BadRequestError('Malformed pagination cursor', 'INVALID_CURSOR');
     }
 
     return {
-      createdAt: new Date(parsedMs).toISOString(),
+      createdAt: DateUtil.toUTCISOString(parsedMs),
       id,
     };
   } catch (error) {

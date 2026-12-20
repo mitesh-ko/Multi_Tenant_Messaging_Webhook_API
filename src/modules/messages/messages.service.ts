@@ -1,5 +1,6 @@
 import { ForbiddenError, NotFoundError } from '#errors/index.js';
 import { decodeCursor, encodeCursor } from '#shared/utils/cursor.js';
+import { DateUtil } from '#shared/utils/date.util.js';
 import { generateUlid } from '#shared/utils/ulid.js';
 import type { PageInfo } from '#shared/utils/api-response.js';
 import { MessagesRepository, messagesRepository } from './messages.repository.js';
@@ -14,7 +15,7 @@ const toIsoOrNull = (value: Date | string | null): string | null => {
   if (!value) {
     return null;
   }
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+  return DateUtil.toUTCISOString(value);
 };
 
 export const toMessageDto = (record: MessageRecord): MessageDto => ({

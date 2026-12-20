@@ -1,4 +1,5 @@
 import { randomBytes } from 'crypto';
+import { DateUtil } from '#shared/utils/date.util.js';
 
 const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const TIME_LENGTH = 10;
@@ -52,7 +53,7 @@ const encodeRandom = (values: number[]): string => {
 /**
  * Generates a 26-character monotonic ULID (Crockford Base32).
  */
-export const generateUlid = (timestampMs = Date.now()): string => {
+export const generateUlid = (timestampMs = DateUtil.toTimestamp()): string => {
   if (timestampMs <= lastTimestamp) {
     lastRandomValues = incrementRandomValues(lastRandomValues);
     return `${encodeTime(lastTimestamp)}${encodeRandom(lastRandomValues)}`;

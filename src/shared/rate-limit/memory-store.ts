@@ -1,3 +1,4 @@
+import { DateUtil } from '#shared/utils/date.util.js';
 import type { TokenBucketResult } from './redis-lua.js';
 
 interface MemoryBucketState {
@@ -14,7 +15,10 @@ export class MemoryTokenBucketStore {
   private readonly nowFn: () => number;
   private readonly maxEntries: number;
 
-  constructor(nowFn: () => number = () => Date.now(), maxEntries: number = DEFAULT_MAX_ENTRIES) {
+  constructor(
+    nowFn: () => number = () => DateUtil.toTimestamp(),
+    maxEntries: number = DEFAULT_MAX_ENTRIES
+  ) {
     this.nowFn = nowFn;
     this.maxEntries = Math.max(1, maxEntries);
   }

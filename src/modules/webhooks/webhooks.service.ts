@@ -16,6 +16,7 @@ import {
   WEBHOOK_EVENT_JOB_NAME,
 } from '#shared/jobs/index.js';
 import { computeWebhookPayloadHash } from '#shared/utils/hash.js';
+import { DateUtil } from '#shared/utils/date.util.js';
 import { evaluateTransition, type WebhookTransitionResult } from './transitions.js';
 import { WebhooksRepository, webhooksRepository } from './webhooks.repository.js';
 import type { ProviderWebhookDto, WebhookIngestResponseDto } from './webhooks.schema.js';
@@ -86,7 +87,7 @@ export class WebhooksService {
       event_id: dto.eventId,
       message_id: dto.messageId,
       status: dto.status,
-      occurred_at: new Date(dto.occurredAt),
+      occurred_at: DateUtil.toDate(dto.occurredAt),
       payload_hash: payloadHash,
     });
 
@@ -196,7 +197,7 @@ export class WebhooksService {
               expectedVersion: message.version,
               nextStatus: decision.nextStatus,
               eventStatus: event.status,
-              occurredAt: new Date(event.occurred_at),
+              occurredAt: DateUtil.toDate(event.occurred_at),
               updateStatus: decision.shouldUpdateMessageStatus,
               backfillTimestamp: decision.shouldBackfillTimestamp,
             },

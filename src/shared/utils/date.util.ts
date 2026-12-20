@@ -227,6 +227,13 @@ export class DateUtil {
   }
 
   /**
+   * Convert a Date, ISO string, or millisecond timestamp into a Date instance
+   */
+  public static toDate(date: Date | string | number = new Date()): Date {
+    return typeof date === 'object' && date instanceof Date ? date : new Date(date);
+  }
+
+  /**
    * Milliseconds timestamp using date-fns getTime
    */
   public static toTimestamp(date: Date | string | number = new Date()): number {

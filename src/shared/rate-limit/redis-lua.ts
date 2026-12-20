@@ -1,4 +1,5 @@
 import type { Redis } from 'ioredis';
+import { DateUtil } from '#shared/utils/date.util.js';
 
 export interface TokenBucketResult {
   allowed: boolean;
@@ -66,7 +67,7 @@ export const consumeRedisTokenBucket = async (
   client: Redis,
   params: RedisTokenBucketParams
 ): Promise<TokenBucketResult> => {
-  const nowMs = params.nowMs ?? Date.now();
+  const nowMs = params.nowMs ?? DateUtil.toTimestamp();
   const rawResult = await client.eval(
     TOKEN_BUCKET_LUA_SCRIPT,
     1,

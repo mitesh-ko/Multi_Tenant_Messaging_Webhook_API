@@ -1,5 +1,6 @@
 import type { Knex } from 'knex';
 import { Database } from '#config/database.config.js';
+import { DateUtil } from '#shared/utils/date.util.js';
 import type { MessageRecord, MessageStatus } from '#modules/messages/messages.schema.js';
 import type { WebhookEventStatus, WebhookTransitionResult } from './transitions.js';
 import type { WebhookEventRecord } from './webhooks.schema.js';
@@ -158,7 +159,7 @@ export class WebhooksRepository {
     minAgeMs: number,
     limit = 100
   ): Promise<WebhookEventRecord[]> {
-    const cutoff = new Date(Date.now() - minAgeMs);
+    const cutoff = DateUtil.toDate(DateUtil.toTimestamp() - minAgeMs);
     return this.db<WebhookEventRecord>('webhook_events')
       .where({ state: 'PENDING' })
       .andWhere('received_at', '<=', cutoff)
