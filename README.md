@@ -8,6 +8,24 @@ A production-oriented multi-tenant messaging REST API and durable provider-webho
 
 ---
 
+## Table of Contents
+
+- [1. Overview & Architecture](#1-overview--architecture)
+  - [High-Level Design (HLD)](#high-level-design-hld)
+  - [Detailed Request Flow (3-Tier Pipeline)](#detailed-request-flow-3-tier-pipeline)
+- [2. Prerequisites](#2-prerequisites)
+- [3. Install, Configure, Migrate, Run & Test](#3-install-configure-migrate-run--test)
+- [4. API Reference & `curl` Examples](#4-api-reference--curl-examples)
+- [5. Database Schema & Indexes](#5-database-schema--indexes)
+- [6. Status Transition Rules](#6-status-transition-rules)
+- [7. Assumptions](#7-assumptions)
+- [8. Trade-offs & Limitations](#8-trade-offs--limitations)
+- [9. Observability](#9-observability)
+- [10. Project Structure & Troubleshooting](#10-project-structure--troubleshooting)
+- [Community & Code of Conduct](#community--code-of-conduct)
+
+---
+
 ## 1. Overview & Architecture
 
 Providers send delivery-status webhook events (`SENT`, `DELIVERED`, `READ`, `FAILED`) that may be retried, duplicated, arrive concurrently, or arrive out of order.
@@ -19,6 +37,59 @@ Providers send delivery-status webhook events (`SENT`, `DELIVERED`, `READ`, `FAI
   - **Controller:** HTTP transport, parameter extraction, `ApiResponse` formatting.
   - **Service:** Domain invariants, status transition rules, ULID generation, payload hashing, transaction boundaries, typed `AppError` subclasses.
   - **Repository:** SQL/Knex queries, row locking (`SELECT ... FOR UPDATE`), `ON CONFLICT` upserts, tenant isolation (`WHERE tenant_id = ?`).
+
+### High-Level Design (HLD)
+
+```mermaid
+flowchart LR
+  subgraph Clients["External Clients"]
+    TC["Tenant Client (x-tenant-id)"]
+    PR["Messaging Provider (x-webhook-secret)"]
+    PM["Prometheus Scraper"]
+  end
+
+  subgraph ApiTier["API Service (:4000)"]
+    MW["Middleware Pipeline (Helmet, CORS, X-Request-Id, Pino, Rate Limit)"]
+    MSG["Messages Module (Controller -> Service -> Repo)"]
+    WH["Webhooks Module (Secret Check -> Zod -> Service -> Repo)"]
+    OBS["Health & Docs (/health, /metrics, /docs)"]
+  end
+
+  subgraph DataTier["Persistence & Messaging"]
+    PG[("PostgreSQL 16 (messages, webhook_events)")]
+    RD[("Redis 7.2 (BullMQ Queue, DLQ, Rate Limit Buckets)")]
+  end
+
+  subgraph WorkerTier["Standalone Worker Service (:9091)"]
+    WK["BullMQ Worker (Concurrency 5, Retry/Backoff)"]
+    SW["Pending Sweeper (webhook:sweep-pending)"]
+    DLQ["Dead-Letter Queue (app-tasks-dlq)"]
+    WM["Worker Metrics (/metrics)"]
+  end
+
+  TC -->|"POST/GET /api/v1/messages & /conversations"| MW
+  PR -->|"POST /api/v1/webhooks/provider"| MW
+  MW --> MSG
+  MW --> WH
+  MW --> OBS
+
+  MW <-->|"Lua Token Bucket"| RD
+  MSG -->|"INSERT / Keyset SELECT (tenant scoped)"| PG
+  WH -->|"INSERT ON CONFLICT DO NOTHING (Ack Point)"| PG
+  WH -->|"Enqueue webhook:process-event (Fail-Fast)"| RD
+
+  RD -->|"Consume Job"| WK
+  WK -->|"TX: SELECT FOR UPDATE + Rank Transition"| PG
+  WK -->|"Exhausted Retries"| DLQ
+  DLQ --> RD
+  SW -->|"Scan Stuck PENDING Rows"| PG
+  SW -->|"Re-enqueue Job"| RD
+
+  PM -->|"GET /metrics"| OBS
+  PM -->|"GET /metrics"| WM
+```
+
+### Detailed Request Flow (3-Tier Pipeline)
 
 ```text
                          ┌─────────────────────────────────────┐
